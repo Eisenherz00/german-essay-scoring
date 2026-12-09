@@ -11,6 +11,7 @@ The layout comes from the [tasks] table of the private TOML config:
     [[tasks.files]]
     set_id = "<set folder name>"
     path = "<file name inside the set folder>"
+    text = "<optional: the sheet's text, used instead of the file when that is only an image>"
 
 A task's text runs from its start line to the next start line or the end of the sheet;
 the start line itself is kept out of the text. Lines are read in the order they stand on
@@ -32,7 +33,7 @@ import sys
 import tomllib
 from collections import defaultdict
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from show_pdf import layout_page_texts
@@ -49,6 +50,7 @@ class TaskLayout:
     header_pattern: re.Pattern[str]
     level_pattern: re.Pattern[str]
     files: tuple[tuple[str, str], ...]  # (set_id, file name)
+    texts: dict[str, str] = field(default_factory=dict)  # set_id -> text used instead of the file
 
 
 def load_layout(path: Path) -> TaskLayout:
@@ -67,7 +69,8 @@ def load_layout(path: Path) -> TaskLayout:
     return TaskLayout(subdir=raw["subdir"], task_start=re.compile(raw["task_start"]),
                       header_pattern=re.compile(raw["header_pattern"]),
                       level_pattern=re.compile(raw["level_pattern"]),
-                      files=tuple((f["set_id"], f["path"]) for f in raw["files"]))
+                      files=tuple((f["set_id"], f["path"]) for f in raw["files"]),
+                      texts={f["set_id"]: f["text"] for f in raw["files"] if "text" in f})
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -116,6 +119,13 @@ def split_sheet(pages: list[str], layout: TaskLayout) -> Sheet:
                  lines_before_first_task=before, repeated_starts=repeated)
 
 
+def sheet_pages(set_id: str, path: Path, layout: TaskLayout) -> list[str] | None:
+    """Returns a sheet's page texts: the config's text if it gives one, else the file's; None if absent."""
+    if set_id in layout.texts:
+        return [layout.texts[set_id]]
+    return layout_page_texts(path) if path.is_file() else None
+
+
 def rated_tasks(path: Path) -> dict[str, set[int]]:
     """Returns the tasks that have ratings, per set, from a harmonised table."""
     tasks: dict[str, set[int]] = defaultdict(set)
@@ -152,7 +162,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     rows, lines = [], []
     for set_id, name in layout.files:
         path = args.root / layout.subdir / set_id / name
-        sheet = split_sheet(layout_page_texts(path), layout) if path.is_file() else None
+        pages = sheet_pages(set_id, path, layout)
+        sheet = split_sheet(pages, layout) if pages is not None else None
         lines.append(sheet_line(set_id, sheet, rated.get(set_id, set()) if rated is not None else None))
         level = layout.level_pattern.search(set_id)
         for task, (minutes, text) in (sheet.tasks.items() if sheet else []):

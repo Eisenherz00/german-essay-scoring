@@ -142,3 +142,31 @@ def test_text_stored_out_of_order_goes_to_the_task_it_stands_under(tmp_path: Pat
     sheet = split_sheet(layout_page_texts(pdf), LAYOUT)
 
     assert sheet.tasks == {1: (None, "first aside"), 2: (None, "second")}
+
+
+def test_text_from_the_config_replaces_the_sheet_file(tmp_path: Path) -> None:
+    """Takes the tasks from the config's text when a sheet has one."""
+    config = tmp_path / "config.toml"
+    config.write_text("""
+[tasks]
+subdir = "docs"
+task_start = '^Task (?P<task>\\d+)'
+header_pattern = '^Page'
+level_pattern = '^(?P<level>L1)_'
+[[tasks.files]]
+set_id = "L1_a"
+path = "image.pdf"
+text = '''
+Task 1
+first
+Task 2
+second
+'''
+""", encoding="utf-8")
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        extract_tasks.main(["--config", str(config), "--root", str(tmp_path), "--out", str(tmp_path)])
+
+    with (tmp_path / "tasks.csv").open(encoding="utf-8") as fh:
+        rows = [(r["task"], r["text"]) for r in csv.DictReader(fh)]
+    assert rows == [("1", "first"), ("2", "second")]
