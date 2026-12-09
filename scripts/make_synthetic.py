@@ -18,6 +18,11 @@ separated by \n), it also writes one one-page PDF per item and set, under
 <out>/<essays.subdir>/<set_id>/, holding the heading lines and
 about 100 random German words (with umlauts and sharp s).
 
+If the config has a [tasks] table with [tasks.synthetic.LEVEL] tables (keys: header,
+task_line with {task} and {minutes}, minutes: one per task), it also writes each
+[[tasks.files]] sheet: the header lines, then per task its start line and about 40
+random words.
+
 Quirks a [[files]] entry may list: "zero_as_token" (writes the first zero token
 instead of 0), "id_as_padded_text" (writes ids as text with spaces and
 non-breaking spaces).
@@ -40,6 +45,7 @@ NOISE_SD = 0.7
 FLAG_CUT = 0.8
 FIRST_RATER_ID = 1000
 ESSAY_WORDS = 100
+TASK_WORDS = 40
 WORDS_PER_LINE = 12
 WORD_LIST = (
     "ich du wir ihr sie und aber weil dass sehr gern heute gestern morgen bald leider "
@@ -169,9 +175,9 @@ def write_text_pdf(path: Path, lines: list[str]) -> None:
         writer.write(fh)
 
 
-def fake_essay(rng: random.Random) -> list[str]:
-    """Returns about ESSAY_WORDS random German words, broken into lines."""
-    words = [rng.choice(WORD_LIST) for _ in range(ESSAY_WORDS)]
+def fake_essay(rng: random.Random, n_words: int = ESSAY_WORDS) -> list[str]:
+    """Returns n_words random German words, broken into lines."""
+    words = [rng.choice(WORD_LIST) for _ in range(n_words)]
     return [" ".join(words[i:i + WORDS_PER_LINE]) for i in range(0, len(words), WORDS_PER_LINE)]
 
 
@@ -192,6 +198,26 @@ def write_essays(config_path: Path, config: Config, out: Path, rng: random.Rando
     return written
 
 
+def write_task_sheets(config_path: Path, config: Config, out: Path, rng: random.Random) -> int:
+    """Writes one synthetic task sheet per [[tasks.files]] entry; returns how many it wrote."""
+    tasks = tomllib.loads(config_path.read_text(encoding="utf-8")).get("tasks", {})
+    templates = tasks.get("synthetic", {})
+    levels = {spec.set_id: spec.level for spec in config.files}
+    written = 0
+    for entry in tasks.get("files", []):
+        level = levels.get(entry["set_id"])
+        if level not in templates:
+            continue
+        template = templates[level]
+        lines = template["header"].split("\n")
+        numbers = sorted({i.task for i in config.code_items.values() if i.level == level})
+        for task, minutes in zip(numbers, template["minutes"], strict=True):
+            lines += [template["task_line"].format(task=task, minutes=minutes), *fake_essay(rng, TASK_WORDS)]
+        write_text_pdf(out / tasks["subdir"] / entry["set_id"] / entry["path"], lines)
+        written += 1
+    return written
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Writes one synthetic workbook per configured file, and essay PDFs if configured."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -209,7 +235,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         rows = build_rows(spec, config, args.raters, rng, references[spec.set_id])
         write_workbook(args.out / spec.path, spec, rows)
     essays = write_essays(args.config, config, args.out, rng)
-    print(f"Wrote {len(config.files)} synthetic workbooks and {essays} essay PDFs under {args.out}/")
+    sheets = write_task_sheets(args.config, config, args.out, rng)
+    print(f"Wrote {len(config.files)} synthetic workbooks, {essays} essay PDFs and {sheets} task sheets "
+          f"under {args.out}/")
     return 0
 
 
