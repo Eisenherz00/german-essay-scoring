@@ -4,7 +4,11 @@ import contextlib
 import csv
 import io
 
+from pathlib import Path
+
 import pytest
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 import extract_documents
 import make_synthetic
@@ -120,8 +124,8 @@ def test_same_text_shares_a_group_and_missing_files_are_reported(toy: dict[str, 
 
     assert printed[:4] == [
         "# Extracted 2 of 3 documents",
-        f"- criteria L1_a: pages 1 (empty 0); words {make_synthetic.DOCUMENT_WORDS}; text group A",
-        f"- criteria L1_b: pages 1 (empty 0); words {make_synthetic.DOCUMENT_WORDS}; text group A",
+        f"- criteria L1_a: pages 1 (empty 0); words {make_synthetic.DOCUMENT_WORDS}; characters dropped 0; text group A",
+        f"- criteria L1_b: pages 1 (empty 0); words {make_synthetic.DOCUMENT_WORDS}; characters dropped 0; text group A",
         "- criteria L2_c: file not found",
     ]
 
@@ -145,3 +149,52 @@ def test_group_letters_compare_normalised_text(texts: list[str], expected: list[
     extract_documents.group_letters(rows)
 
     assert [r["text_group"] for r in rows] == expected
+
+
+def write_pdf(path: Path, content: bytes) -> None:
+    """Writes a one-page PDF with the given content stream and a Courier font named F1."""
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=400, height=200)
+    font = DictionaryObject({
+        NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Courier"),
+    })
+    page[NameObject("/Resources")] = DictionaryObject(
+        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})})
+    stream = DecodedStreamObject()
+    stream.set_data(content)
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    with path.open("wb") as fh:
+        writer.write(fh)
+
+
+# Cells written column by column, as a table's PDF stores them.
+TABLE = (b"BT /F1 10 Tf 1 0 0 1 50 150 Tm (A) Tj ET BT /F1 10 Tf 1 0 0 1 50 130 Tm (good) Tj ET "
+         b"BT /F1 10 Tf 1 0 0 1 200 150 Tm (B) Tj ET BT /F1 10 Tf 1 0 0 1 200 130 Tm (fair) Tj ET ")
+SIDEWAYS_LABEL = b"BT /F1 10 Tf 0 1 -1 0 20 50 Tm (TASK) Tj ET "
+
+
+@pytest.mark.parametrize(
+    ("content", "expected_dropped"),
+    [(TABLE, "0"), (TABLE + SIDEWAYS_LABEL, "4")],
+    ids=["no-sideways-text", "sideways-label"],
+)
+def test_table_rows_stay_together_and_sideways_text_is_counted(
+    tmp_path: Path, content: bytes, expected_dropped: str
+) -> None:
+    """Reads a table row by row with aligned columns and counts the sideways characters it lacks."""
+    config = tmp_path / "config.toml"
+    config.write_text('[documents]\nsubdir = "docs"\n[[documents.files]]\nkind = "criteria"\n'
+                      'set_id = "L1_a"\npath = "c.pdf"\n', encoding="utf-8")
+    (tmp_path / "docs" / "L1_a").mkdir(parents=True)
+    write_pdf(tmp_path / "docs" / "L1_a" / "c.pdf", content)
+
+    with contextlib.redirect_stdout(io.StringIO()):
+        extract_documents.main(["--config", str(config), "--root", str(tmp_path), "--out", str(tmp_path)])
+
+    with (tmp_path / "documents.csv").open(encoding="utf-8") as fh:
+        row = next(csv.DictReader(fh))
+    lines = [line for line in row["text"].splitlines() if line]
+    assert [line.split() for line in lines] == [["A", "B"], ["good", "fair"]]
+    assert lines[0].index("B") == lines[1].index("fair")
+    assert row["dropped_chars"] == expected_dropped
