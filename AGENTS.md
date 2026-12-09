@@ -36,7 +36,6 @@ Always:
 - Fix the cause of a `FutureWarning` or `DeprecationWarning` raised by this repository's code.
   Filter one raised inside a third-party package only in the pytest config, with a ticket.
 - Change every environment's config alike when a change applies to all.
-- End every commit message you propose with your `Co-authored-by:` trailer.
 - Stop and report after two or three failed attempts at the same problem: what you tried,
   what failed, what you suspect.
 
