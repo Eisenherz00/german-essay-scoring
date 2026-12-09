@@ -9,7 +9,7 @@ project's data server. Never commit data, model outputs that contain text, or no
 
 ```
 scripts/
-  inventory.py    privacy-safe inventory of a data folder (structure and counts only, no cell contents)
+  inventory.py    privacy-safe inventory and format probe of a data folder (no cell contents)
 tests/            unit tests
 ```
 
@@ -32,7 +32,8 @@ Without uv: `python3 -m venv .venv && .venv/bin/pip install openpyxl pytest`.
 
 `inventory.py` prints a summary that contains no cell contents. File and folder names are pseudonymised
 (`D01/F001.pdf`); the real names are only in `files.csv`, which stays on the server. Check the column
-names before you share the summary. Run `python scripts/inventory.py --help` for the options.
+names before you share the summary; `--dump-max-rows` and `--docx-text` print real content of small
+code-book sheets and .docx files. Run `python scripts/inventory.py --help` for the options.
 
 ## Licence
 

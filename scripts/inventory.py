@@ -1,45 +1,55 @@
-"""Privacy-safe inventory of a data folder (run this ON THE SERVER).
+"""Prints a privacy-safe inventory and format probe of a data folder (run on the server).
 
-Lists every file and profiles every xlsx sheet WITHOUT printing cell contents:
-- files: relative path, extension, size, pages (pdf, if `pdfinfo` exists),
-  optionally the number of files per folder whose name matches a pattern
-- xlsx sheets: rows, columns, header names, row fill colours
-- xlsx columns: type, missing, number of distinct values, and only for
-  non-ID numeric columns: min/max and (if <= 12 distinct) value counts
+One run reads the folder (read only) and prints one report:
+- files: count per extension and per folder, pages and text layer of PDFs;
+- xlsx sheets: rows, columns, header, fill colours of the data rows;
+- xlsx columns, by role:
+  - id (name matches ID_LIKE): distinct count, rows per value (min/median/max),
+    rows equal to --reference-value and their fill colours;
+  - score (in --score-columns): the distinct values, without counts;
+  - code (in --code-columns): values with counts, or shapes if more than MAX_CODES;
+  - other: numbers as min/max/distinct, text as value shapes.
 
-Text cells are never printed, only their count and length. ID-like columns
-(rater, tester, candidate, name, country, centre, ...) get counts only.
-Long header cells (possible text in row 1) are replaced by "<text, N chars>".
-E-mail addresses and digit runs of 5+ digits in sheet and column names are masked.
+A value shape replaces upper-case runs by "A", lower-case runs by "a" and digit
+runs by "9" ("B1w_Example3.2: Text" -> "A9a_Aa9.9: Aa"). Counts below MIN_COUNT
+print as "<5". E-mail addresses and runs of 5+ digits in names are masked.
+File and folder names are pseudonymised (D01/F001.xlsx) unless --real-names;
+the mapping is in <out>/files.csv, which stays on the server.
 
-File and folder names are pseudonymised in the printed summary by default
-(D01/F001.pdf, ...); the mapping to the real names is only in files.csv,
-which stays on the server. Use --real-names to print the real names.
+Options that print real content, for files without personal data only:
+--dump-max-rows N (whole sheets with at most N rows and no id column),
+--docx-text (text of .docx files). Read the report before you share it.
 
-Usage (on the data server; data-specific patterns are passed as options,
-so nothing about the private data's layout lives in this public repo):
-    python scripts/inventory.py <data_dir> --out outputs/inventory \
-        [--file-pattern REGEX] [--count-equal COLUMN=VALUE ...] [--real-names]
+Usage:
+    python scripts/inventory.py <data_dir> --out outputs/inventory \\
+        [--code-columns A,B] [--score-columns C] [--reference-value 0] \\
+        [--file-pattern REGEX] [--dump-max-rows 100] [--docx-text] [--real-names]
 
-Writes files.csv, sheets.csv, columns.csv to --out and prints a summary.
-Needs openpyxl for xlsx profiling; without it, xlsx files are only listed.
+The report is printed and saved as <out>/report.txt.
 """
-from __future__ import annotations
 
 import argparse
 import csv
 import datetime as dt
 import re
 import shutil
+import statistics
 import subprocess
 import sys
+import zipfile
 from collections import Counter
-from dataclasses import asdict, dataclass, field
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, replace
+from enum import StrEnum
 from pathlib import Path
-from typing import Any, Iterable
+from xml.etree import ElementTree
 
 MAX_HEADER_LEN = 40
-MAX_VALUE_COUNTS = 12
+MIN_COUNT = 5
+MAX_CODES = 80
+MAX_SHAPES = 12
+MAX_SHAPE_LEN = 60
+MIN_TEXT_LAYER_CHARS = 50
 ID_LIKE = re.compile(
     r"tester|rater|pr[uü]fer|candidate|kandidat|teilnehm|name|mail|country|land|"
     r"centre|center|zentrum|institut|birth|geburt|address|adresse|phone|telefon|"
@@ -48,54 +58,73 @@ ID_LIKE = re.compile(
 )
 EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
 LONG_NUMBER = re.compile(r"\d{5,}")
+WORD_NS = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 
 
-@dataclass
+class Role(StrEnum):
+    """Role of a column, which decides what the report may print about it."""
+
+    ID = "id"
+    SCORE = "score"
+    CODE = "code"
+    OTHER = "other"
+
+
+@dataclass(frozen=True, kw_only=True)
+class Options:
+    """Holds the command-line settings that shape the report."""
+
+    code_columns: frozenset[str] = frozenset()
+    score_columns: frozenset[str] = frozenset()
+    reference_value: str | None = None
+    file_pattern: re.Pattern[str] | None = None
+    dump_max_rows: int = 0
+    docx_text: bool = False
+    real_names: bool = False
+
+
+@dataclass(frozen=True, kw_only=True)
 class FileInfo:
+    """Holds one file's real path, its displayed name and file-level facts."""
+
     path: str
     folder: str
     ext: str
     size_kb: float
-    pages: int | None = None
-    matches_pattern: bool = False
-    display: str = ""  # pseudonym shown in the summary, e.g. D01/F001.pdf
+    display: str = ""
     folder_display: str = ""
+    pages: int | None = None
+    text_chars: int | None = None
+    matches_pattern: bool = False
 
 
-@dataclass
-class SheetInfo:
-    file: str
-    sheet: str
-    n_rows: int  # data rows, header excluded
-    n_cols: int
-    header: str  # " | "-joined, sanitised
-    fill_counts: str  # "FFFF0000:12; none:4988", first cell of each data row
+@dataclass(frozen=True, kw_only=True)
+class Sheet:
+    """Holds one sheet: sanitised header, data rows and each row's fill colour."""
+
+    title: str
+    header: list[str]
+    rows: list[list[object]]
+    fills: list[str]
 
 
-@dataclass
-class ColumnProfile:
-    file: str
-    sheet: str
-    column: str
-    kind: str  # empty / numeric / text / date / bool / mixed
-    id_like: bool
-    n_missing: int
-    n_unique: int
-    min: float | None = None
-    max: float | None = None
-    text_len_mean: float | None = None
-    text_len_max: int | None = None
-    value_counts: str = ""  # only numeric, non-ID, <= MAX_VALUE_COUNTS distinct
-    count_equal: dict[str, int] = field(default_factory=dict)  # {"value": n_rows}
-
+# --- masking and formatting -------------------------------------------------
 
 def mask_text(text: str) -> str:
-    """Mask e-mail addresses and long digit runs (IDs); 4-digit years survive."""
+    """Masks e-mail addresses and runs of 5+ digits; 4-digit years stay."""
     return LONG_NUMBER.sub("<num>", EMAIL.sub("<email>", text))
 
 
-def safe_header(value: Any, index: int) -> str:
-    """Return a column name that cannot leak a text cell from row 1."""
+def safe_header(value: object, index: int) -> str:
+    """Returns a column name that cannot leak a text cell from row 1.
+
+    Args:
+        value: The header cell's value.
+        index: The column's 0-based position.
+
+    Returns:
+        "<colN>" for an empty cell, "<text, N chars>" for a long one, else the masked text.
+    """
     if value is None or str(value).strip() == "":
         return f"<col{index + 1}>"
     text = str(value).strip().replace("\n", " ")
@@ -104,70 +133,51 @@ def safe_header(value: Any, index: int) -> str:
     return mask_text(text)
 
 
-def assign_display_names(files: list[FileInfo], real_names: bool = False) -> None:
-    """Fill FileInfo.display / folder_display: pseudonyms unless real_names."""
-    folders = sorted({f.folder for f in files})
-    folder_ids = {d: d if real_names or d == "." else f"D{i:02d}"
-                  for i, d in enumerate((d for d in folders if d != "."), start=1)}
-    folder_ids.setdefault(".", ".")
-    for folder in folders:
-        in_folder = [f for f in files if f.folder == folder]
-        for i, f in enumerate(in_folder, start=1):
-            f.folder_display = folder_ids[folder]
-            f.display = f.path if real_names else (
-                f"F{i:03d}{f.ext}" if folder == "." else f"{folder_ids[folder]}/F{i:03d}{f.ext}")
+def fmt_count(n: int) -> str:
+    """Formats a count, printing counts from 1 to MIN_COUNT - 1 as "<5"."""
+    return f"<{MIN_COUNT}" if 0 < n < MIN_COUNT else str(n)
 
 
-def is_id_like(column: str) -> bool:
-    return bool(ID_LIKE.search(column))
+def value_shape(value: object) -> str:
+    """Maps a value to a type tag, or text to its runs of character classes.
 
+    Args:
+        value: A cell value.
 
-def value_kind(value: Any) -> str:
-    if value is None or (isinstance(value, str) and value.strip() == ""):
-        return "missing"
-    if isinstance(value, bool):
-        return "bool"
-    if isinstance(value, (int, float)):
-        return "numeric"
-    if isinstance(value, (dt.datetime, dt.date, dt.time)):
-        return "date"
-    return "text"
-
-
-def profile_column(file: str, sheet: str, column: str, values: list[Any],
-                   count_values: Iterable[str] = ()) -> ColumnProfile:
-    """Summarise one column; never stores text values.
-
-    count_values: values (as given on the command line) whose row count is
-    reported even for ID-like columns, e.g. a reference-rater code.
+    Returns:
+        "<empty>", "<int>", "<float>", "<date>" or "<bool>" for non-text values;
+        for text, runs of upper-case, lower-case and digits as "A", "a", "9".
     """
-    kinds = [value_kind(v) for v in values]
-    present = [v for v, k in zip(values, kinds) if k != "missing"]
-    present_kinds = {k for k in kinds if k != "missing"}
-    kind = "empty" if not present_kinds else (
-        present_kinds.pop() if len(present_kinds) == 1 else "mixed")
-    id_like = is_id_like(column)
-    prof = ColumnProfile(
-        file=file, sheet=sheet, column=column, kind=kind, id_like=id_like,
-        n_missing=len(values) - len(present),
-        n_unique=len({str(v) for v in present}),
-    )
-    if kind == "numeric" and not id_like:
-        nums = [float(v) for v in present]
-        prof.min, prof.max = min(nums), max(nums)
-        if prof.n_unique <= MAX_VALUE_COUNTS:
-            counts = Counter(present)
-            prof.value_counts = "; ".join(f"{k}:{counts[k]}" for k in sorted(counts))
-    if kind in ("text", "mixed"):
-        lengths = [len(str(v)) for v in present]
-        prof.text_len_mean = round(sum(lengths) / len(lengths), 1)
-        prof.text_len_max = max(lengths)
-    for target in count_values:
-        prof.count_equal[target] = sum(1 for v in present if _same_value(v, target))
-    return prof
+    match value:
+        case None:
+            return "<empty>"
+        case bool():
+            return "<bool>"
+        case int():
+            return "<int>"
+        case float():
+            return "<int>" if value.is_integer() else "<float>"
+        case dt.date() | dt.time():
+            return "<date>"
+    out: list[str] = []
+    for ch in str(value):
+        cls = "9" if ch.isdigit() else ("A" if ch.isupper() else "a") if ch.isalpha() else ch
+        if not (out and out[-1] == cls and cls in "9Aa"):
+            out.append(cls)
+    shape = "".join(out)
+    return shape if len(shape) <= MAX_SHAPE_LEN else shape[:MAX_SHAPE_LEN] + "…"
 
 
-def _same_value(value: Any, target: str) -> bool:
+def sort_key(text: str) -> tuple[int, float, str]:
+    """Sorts numbers numerically before other text."""
+    try:
+        return (0, float(text), "")
+    except ValueError:
+        return (1, 0.0, text)
+
+
+def same_value(value: object, target: str) -> bool:
+    """Tells whether a cell equals a target given as text, comparing numbers numerically."""
     text = str(value).strip()
     if text == target:
         return True
@@ -177,7 +187,94 @@ def _same_value(value: Any, target: str) -> bool:
         return False
 
 
-def fill_key(cell: Any) -> str:
+# --- column descriptions ----------------------------------------------------
+
+def column_role(name: str, options: Options) -> Role:
+    """Returns a column's role from its name and the command-line column lists."""
+    if ID_LIKE.search(name):
+        return Role.ID
+    if name in options.score_columns:
+        return Role.SCORE
+    if name in options.code_columns:
+        return Role.CODE
+    return Role.OTHER
+
+
+def shapes_line(values: list[object]) -> str:
+    """Summarises values as their most common shapes with suppressed counts."""
+    counts = Counter(value_shape(v) for v in values)
+    parts = [f"{s!r}:{fmt_count(n)}" for s, n in counts.most_common(MAX_SHAPES)]
+    rest = len(counts) - MAX_SHAPES
+    return "; ".join(parts) + (f"; (+{rest} more shapes)" if rest > 0 else "")
+
+
+def describe_id(values: list[object], fills: list[str], reference: str | None) -> str:
+    """Describes an id column by counts only."""
+    present = [v for v in values if v is not None]
+    sizes = sorted(Counter(str(v) for v in present).values())
+    if not sizes:
+        return "empty"
+    text = (f"distinct={len(sizes)}; rows per value min/median/max="
+            f"{sizes[0]}/{statistics.median(sizes):g}/{sizes[-1]}")
+    if reference is not None:
+        ref_fills = Counter(f for v, f in zip(values, fills) if v is not None and same_value(v, reference))
+        text += f"; rows =={reference}: {fmt_count(sum(ref_fills.values()))}"
+        if ref_fills:
+            text += " (fills: " + "; ".join(f"{k}:{fmt_count(n)}" for k, n in ref_fills.most_common()) + ")"
+    return f"{text}; shapes: {shapes_line(present)}"
+
+
+def describe_score(values: list[object]) -> str:
+    """Describes a score column by its distinct values, without counts."""
+    distinct = {str(v) for v in values if v is not None}
+    if len(distinct) > MAX_CODES:
+        return f"distinct={len(distinct)} (more than {MAX_CODES}); shapes: {shapes_line(list(distinct))}"
+    return "values: " + ", ".join(sorted(distinct, key=sort_key))
+
+
+def describe_code(values: list[object]) -> str:
+    """Describes a code column by values and counts, or by shapes when there are many."""
+    counts = Counter(mask_text(str(v)) for v in values if v is not None)
+    if len(counts) > MAX_CODES:
+        return f"distinct={len(counts)} (more than {MAX_CODES}); shapes: {shapes_line(values)}"
+    return "values: " + "; ".join(f"{k}:{fmt_count(counts[k])}" for k in sorted(counts, key=sort_key))
+
+
+def describe_other(values: list[object]) -> str:
+    """Describes any other column: numbers by min/max/distinct, else by shapes."""
+    present = [v for v in values if v is not None]
+    numbers = [v for v in present if isinstance(v, int | float) and not isinstance(v, bool)]
+    if present and len(numbers) == len(present):
+        return f"numeric; min={min(numbers):g}; max={max(numbers):g}; distinct={len(set(numbers))}"
+    return shapes_line(present)
+
+
+DESCRIBERS = {Role.SCORE: describe_score, Role.CODE: describe_code, Role.OTHER: describe_other}
+
+
+def describe_sheet(sheet: Sheet, options: Options) -> list[str]:
+    """Returns the report lines for one sheet."""
+    fills = "; ".join(f"{k}:{fmt_count(n)}" for k, n in Counter(sheet.fills).most_common())
+    lines = [f"  [{sheet.title}] {len(sheet.rows)} rows x {len(sheet.header)} cols; fills: {fills}"]
+    roles = [column_role(h, options) for h in sheet.header]
+    for i, (name, role) in enumerate(zip(sheet.header, roles)):
+        values = [row[i] for row in sheet.rows]
+        detail = (describe_id(values, sheet.fills, options.reference_value) if role is Role.ID
+                  else DESCRIBERS[role](values))
+        missing = sum(v is None for v in values)
+        lines.append(f"    - {name} ({role}, missing={fmt_count(missing)}): {detail}")
+    if 0 < len(sheet.rows) <= options.dump_max_rows and Role.ID not in roles:
+        lines.append("    dump (tab-separated):")
+        lines.append("      " + "\t".join(sheet.header))
+        lines += ["      " + "\t".join("" if v is None else mask_text(str(v)) for v in row)
+                  for row in sheet.rows]
+    return lines
+
+
+# --- reading files ------------------------------------------------------------
+
+def fill_key(cell: object) -> str:
+    """Returns a cell's solid fill colour as ARGB text, or "none"."""
     fill = getattr(cell, "fill", None)
     color = getattr(getattr(fill, "fgColor", None), "rgb", None)
     if not getattr(fill, "fill_type", None) or not isinstance(color, str):
@@ -185,163 +282,206 @@ def fill_key(cell: Any) -> str:
     return color
 
 
-def profile_xlsx(path: Path, rel: str, count_equal: dict[str, list[str]] | None = None,
-                 ) -> tuple[list[SheetInfo], list[ColumnProfile]]:
-    import openpyxl  # imported lazily so the file listing works without it
+def read_sheets(path: Path) -> list[Sheet]:
+    """Reads every sheet of a workbook, read-only, skipping empty rows."""
+    import openpyxl  # lazy: the file listing works without it
 
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
-    sheets: list[SheetInfo] = []
-    columns: list[ColumnProfile] = []
+    sheets = []
     try:
         for ws in wb.worksheets:
-            rows = ws.iter_rows()
-            header_cells = next(rows, None)
-            if header_cells is None:
-                sheets.append(SheetInfo(rel, ws.title, 0, 0, "", ""))
-                continue
+            rows_iter = ws.iter_rows()
+            header_cells = next(rows_iter, None) or ()
             header = [safe_header(c.value, i) for i, c in enumerate(header_cells)]
-            col_values: list[list[Any]] = [[] for _ in header]
-            fills: Counter[str] = Counter()
-            n_rows = 0
-            for row in rows:
+            rows, fills = [], []
+            for row in rows_iter:
                 if all(c.value is None for c in row):
                     continue
-                n_rows += 1
-                if row:
-                    fills[fill_key(row[0])] += 1
-                for i, cell in enumerate(row[: len(header)]):
-                    col_values[i].append(cell.value)
-            for vals in col_values:  # pad short rows
-                vals.extend([None] * (n_rows - len(vals)))
-            sheets.append(SheetInfo(
-                rel, mask_text(ws.title), n_rows, len(header), " | ".join(header),
-                "; ".join(f"{k}:{v}" for k, v in fills.most_common()),
-            ))
-            columns.extend(
-                profile_column(rel, mask_text(ws.title), h, v, (count_equal or {}).get(h, ()))
-                for h, v in zip(header, col_values))
+                values = [c.value for c in row[: len(header)]]
+                rows.append(values + [None] * (len(header) - len(values)))
+                fills.append(fill_key(row[0]) if row else "none")
+            sheets.append(Sheet(title=mask_text(ws.title), header=header, rows=rows, fills=fills))
     finally:
         wb.close()
-    return sheets, columns
+    return sheets
 
 
-def pdf_pages(path: Path) -> int | None:
-    if not shutil.which("pdfinfo"):
+def run_tool(args: list[str]) -> str | None:
+    """Runs a command-line tool if installed and returns its stdout, else None."""
+    if not shutil.which(args[0]):
         return None
     try:
-        out = subprocess.run(["pdfinfo", str(path)], capture_output=True, text=True, timeout=30).stdout
+        return subprocess.run(args, capture_output=True, text=True, timeout=30, check=False).stdout
     except (subprocess.SubprocessError, OSError):
         return None
-    match = re.search(r"^Pages:\s+(\d+)", out, re.MULTILINE)
-    return int(match.group(1)) if match else None
 
 
-def scan_files(root: Path, file_pattern: re.Pattern[str] | None = None) -> list[FileInfo]:
+def pdf_facts(path: Path) -> tuple[int | None, int | None]:
+    """Returns a PDF's page count and the character count of page 1's text layer."""
+    info = run_tool(["pdfinfo", str(path)])
+    match = re.search(r"^Pages:\s+(\d+)", info or "", re.MULTILINE)
+    text = run_tool(["pdftotext", "-l", "1", str(path), "-"])
+    return (int(match.group(1)) if match else None, None if text is None else len(text.strip()))
+
+
+def docx_text(path: Path) -> list[str]:
+    """Extracts paragraphs and table rows of a .docx file as text lines."""
+    with zipfile.ZipFile(path) as zf:
+        root = ElementTree.fromstring(zf.read("word/document.xml"))
+    body = root.find(f"{WORD_NS}body")
+    lines: list[str] = []
+    for block in body if body is not None else []:
+        if block.tag == f"{WORD_NS}p":
+            text = "".join(t.text or "" for t in block.iter(f"{WORD_NS}t")).strip()
+            if text:
+                lines.append(text)
+        elif block.tag == f"{WORD_NS}tbl":
+            for tr in block.iter(f"{WORD_NS}tr"):
+                cells = ["".join(t.text or "" for t in tc.iter(f"{WORD_NS}t")).strip()
+                         for tc in tr.iter(f"{WORD_NS}tc")]
+                lines.append(" | ".join(cells))
+    return lines
+
+
+def scan_files(root: Path, options: Options) -> list[FileInfo]:
+    """Lists the files under root with size, PDF facts and display names."""
     infos = []
     for path in sorted(p for p in root.rglob("*") if p.is_file()):
         if path.name.startswith(("~$", ".")):  # Office lock files, hidden files
             continue
         rel = path.relative_to(root)
         ext = path.suffix.lower()
+        pages, chars = pdf_facts(path) if ext == ".pdf" else (None, None)
         infos.append(FileInfo(
             path=str(rel), folder=str(rel.parent), ext=ext,
-            size_kb=round(path.stat().st_size / 1024, 1),
-            pages=pdf_pages(path) if ext == ".pdf" else None,
-            matches_pattern=bool(file_pattern and file_pattern.search(path.stem)),
+            size_kb=round(path.stat().st_size / 1024, 1), pages=pages, text_chars=chars,
+            matches_pattern=bool(options.file_pattern and options.file_pattern.search(path.stem)),
         ))
-    return infos
+    return assign_display_names(infos, real_names=options.real_names)
 
 
-def write_csv(path: Path, rows: Iterable[Any]) -> None:
-    dicts = [asdict(r) for r in rows]
-    if not dicts:
-        path.write_text("")
-        return
-    with path.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=list(dicts[0]))
-        writer.writeheader()
-        writer.writerows(dicts)
+def assign_display_names(files: list[FileInfo], *, real_names: bool) -> list[FileInfo]:
+    """Returns the files with display names: pseudonyms (D01/F001.ext) unless real_names."""
+    others = sorted({f.folder for f in files} - {"."})
+    folder_ids = {".": "."} | {d: d if real_names else f"D{i:02d}" for i, d in enumerate(others, start=1)}
+    counters: Counter[str] = Counter()
+    named = []
+    for f in files:
+        counters[f.folder] += 1
+        pseudonym = f"F{counters[f.folder]:03d}{f.ext}"
+        if f.folder != ".":
+            pseudonym = f"{folder_ids[f.folder]}/{pseudonym}"
+        named.append(replace(f, display=f.path if real_names else pseudonym,
+                             folder_display=folder_ids[f.folder]))
+    return named
 
 
-def summary(files: list[FileInfo], sheets: list[SheetInfo], columns: list[ColumnProfile],
-            skipped: list[str], pseudonymised: bool = True) -> str:
-    shown = {f.path: f.display or f.path for f in files}
-    lines = [f"# Inventory: {len(files)} files, {len(sheets)} xlsx sheets"]
-    if pseudonymised:
-        lines.append("(file and folder names pseudonymised; real names only in files.csv)")
-    lines.append("")
-    lines.append("## Files by extension")
-    for ext, n in Counter(f.ext or "<none>" for f in files).most_common():
-        lines.append(f"- {ext}: {n}")
-    lines += ["", "## Per folder (files / files matching --file-pattern / xlsx)"]
+# --- report -----------------------------------------------------------------------
+
+def files_section(files: list[FileInfo], options: Options) -> list[str]:
+    """Returns the per-extension and per-folder counts."""
+    lines = ["## Files by extension"]
+    lines += [f"- {ext}: {n}" for ext, n in Counter(f.ext or "<none>" for f in files).most_common()]
+    lines += ["", "## Per folder (files / matching --file-pattern / xlsx / pdf / pdf with text layer)"]
     for folder in sorted({f.folder for f in files}):
         fs = [f for f in files if f.folder == folder]
-        lines.append(f"- {fs[0].folder_display or folder}: {len(fs)} / "
-                     f"{sum(f.matches_pattern for f in fs)} / {sum(f.ext == '.xlsx' for f in fs)}")
-    lines += ["", "## xlsx sheets (rows x cols; fill colours of data rows)"]
-    for s in sheets:
-        lines.append(f"- {shown[s.file]} [{s.sheet}]: {s.n_rows} x {s.n_cols}; fills: {s.fill_counts}")
-        lines.append(f"    columns: {s.header}")
-    counted = [c for c in columns if c.count_equal]
-    if counted:
-        lines += ["", "## Rows per --count-equal value"]
-        lines += [f"- {shown[c.file]} [{c.sheet}] {c.column}: "
-                  + "; ".join(f"={k}: {n}" for k, n in c.count_equal.items()) for c in counted]
+        pdfs = [f for f in fs if f.ext == ".pdf"]
+        with_text = sum(1 for f in pdfs if (f.text_chars or 0) > MIN_TEXT_LAYER_CHARS)
+        text_info = str(with_text) if any(f.text_chars is not None for f in pdfs) else "?"
+        lines.append(f"- {fs[0].folder_display}: {len(fs)} / {sum(f.matches_pattern for f in fs)} / "
+                     f"{sum(f.ext == '.xlsx' for f in fs)} / {len(pdfs)} / {text_info}")
+    if options.real_names:
+        lines += ["", "## File names"]
+        lines += [f"- {f.display} ({f.size_kb:g} KB" + (f", {f.pages} p." if f.pages else "") + ")"
+                  for f in files]
+    return lines
+
+
+def xlsx_section(root: Path, files: list[FileInfo], options: Options) -> list[str]:
+    """Returns the sheet and column descriptions of every xlsx file."""
+    lines = ["## xlsx"]
+    for f in (f for f in files if f.ext == ".xlsx"):
+        lines.append(f"- {f.display}")
+        try:
+            sheets = read_sheets(root / f.path)
+        except Exception as exc:  # noqa: BLE001  # report the type only and go on
+            lines.append(f"  error: {type(exc).__name__}")
+            continue
+        for sheet in sheets:
+            lines += describe_sheet(sheet, options)
+    return lines
+
+
+def docx_section(root: Path, files: list[FileInfo]) -> list[str]:
+    """Returns the text of every .docx file."""
+    lines = ["## docx text"]
+    for f in (f for f in files if f.ext == ".docx"):
+        lines += [f"### {f.display}"] + docx_text(root / f.path)
+    return lines
+
+
+def build_report(root: Path, files: list[FileInfo], options: Options) -> str:
+    """Builds the whole report."""
+    title = f"# Inventory: {len(files)} files"
+    if not options.real_names:
+        title += " (names pseudonymised; real names only in files.csv)"
+    sections = [[title], files_section(files, options), xlsx_section(root, files, options)]
+    skipped = [f"- {f.display} ({f.ext} listed only)" for f in files
+               if f.ext in (".xls", ".xlsm", ".csv", ".doc") or (f.ext == ".docx" and not options.docx_text)]
     if skipped:
-        lines += ["", "## Not profiled"] + [f"- {s}" for s in skipped]
-    return "\n".join(lines)
+        sections.append(["## Not profiled", *skipped])
+    if options.docx_text:
+        sections.append(docx_section(root, files))
+    return "\n\n".join("\n".join(s) for s in sections)
 
 
-def main(argv: list[str] | None = None) -> int:
+def write_files_csv(path: Path, files: list[FileInfo]) -> None:
+    """Writes the file list with real and displayed names."""
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(asdict(files[0])) if files else ["path"])
+        writer.writeheader()
+        writer.writerows(asdict(f) for f in files)
+
+
+def parse_args(argv: Sequence[str] | None) -> tuple[Path, Path, Options]:
+    """Parses the command line into data root, output folder and options."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("root", type=Path, help="data folder to inventory")
+    ap.add_argument("root", type=Path, help="data folder to inventory (read only)")
     ap.add_argument("--out", type=Path, default=Path("outputs/inventory"),
-                    help="where to write files/sheets/columns CSVs (keep it on the server)")
+                    help="folder for report.txt and files.csv (keep it on the server)")
+    ap.add_argument("--code-columns", default="", help="comma-separated columns whose values are codes")
+    ap.add_argument("--score-columns", default="", help="comma-separated columns holding scores")
+    ap.add_argument("--reference-value", help="value of an id column that marks reference rows")
     ap.add_argument("--file-pattern", help="regex on file names; matches are counted per folder")
-    ap.add_argument("--count-equal", action="append", default=[], metavar="COLUMN=VALUE",
-                    help="count rows where COLUMN equals VALUE (repeatable)")
-    ap.add_argument("--real-names", action="store_true",
-                    help="print real file/folder names instead of pseudonyms")
+    ap.add_argument("--dump-max-rows", type=int, default=0,
+                    help="print whole sheets up to this many rows if they have no id column")
+    ap.add_argument("--docx-text", action="store_true", help="print the text of .docx files")
+    ap.add_argument("--real-names", action="store_true", help="print real file and folder names")
     args = ap.parse_args(argv)
     if not args.root.is_dir():
         ap.error(f"not a directory: {args.root}")
-    count_equal: dict[str, list[str]] = {}
-    for item in args.count_equal:
-        col, sep, val = item.partition("=")
-        if not sep:
-            ap.error(f"--count-equal needs COLUMN=VALUE, got {item!r}")
-        count_equal.setdefault(col.strip(), []).append(val.strip())
-    file_pattern = re.compile(args.file_pattern, re.IGNORECASE) if args.file_pattern else None
-    args.out.mkdir(parents=True, exist_ok=True)
+    options = Options(
+        code_columns=frozenset(c.strip() for c in args.code_columns.split(",") if c.strip()),
+        score_columns=frozenset(c.strip() for c in args.score_columns.split(",") if c.strip()),
+        reference_value=args.reference_value,
+        file_pattern=re.compile(args.file_pattern, re.IGNORECASE) if args.file_pattern else None,
+        dump_max_rows=args.dump_max_rows,
+        docx_text=args.docx_text,
+        real_names=args.real_names,
+    )
+    return args.root, args.out, options
 
-    files = scan_files(args.root, file_pattern)
-    assign_display_names(files, args.real_names)
-    sheets: list[SheetInfo] = []
-    columns: list[ColumnProfile] = []
-    skipped: list[str] = []
-    try:
-        import openpyxl  # noqa: F401
-        have_openpyxl = True
-    except ImportError:
-        have_openpyxl = False
-        skipped.append("all .xlsx (openpyxl not installed)")
-    for f in files:
-        if f.ext == ".xlsx" and have_openpyxl:
-            try:
-                s, c = profile_xlsx(args.root / f.path, f.path, count_equal)
-            except Exception as exc:  # keep going; report the error type only
-                skipped.append(f"{f.display} ({type(exc).__name__})")
-                continue
-            sheets += s
-            columns += c
-        elif f.ext in (".xls", ".xlsm", ".csv", ".docx", ".doc"):
-            skipped.append(f"{f.display} (type {f.ext} listed only)")
 
-    write_csv(args.out / "files.csv", files)
-    write_csv(args.out / "sheets.csv", sheets)
-    write_csv(args.out / "columns.csv", columns)
-    print(summary(files, sheets, columns, skipped, pseudonymised=not args.real_names))
-    print(f"\nCSVs written to {args.out}/")
+def main(argv: Sequence[str] | None = None) -> int:
+    """Scans the folder, prints the report and writes report.txt and files.csv."""
+    root, out, options = parse_args(argv)
+    files = scan_files(root, options)
+    report = build_report(root, files, options)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "report.txt").write_text(report + "\n", encoding="utf-8")
+    write_files_csv(out / "files.csv", files)
+    print(report)
+    print(f"\nSaved to {out}/report.txt (file-name map: {out}/files.csv)")
     return 0
 
 
