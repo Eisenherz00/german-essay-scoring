@@ -10,7 +10,7 @@ import pytest
 
 import harmonise
 import make_synthetic
-from harmonise import RowIssue, band_of, load_config, parse_id
+from harmonise import RowIssue, band_of, load_config, normalise_header, parse_id
 
 RATERS = 6
 TOY_CONFIG = """
@@ -184,3 +184,48 @@ def test_harmonise_reports_mismatching_points_and_code(toy: dict[str, object], t
 
     assert result.issues == [{"source_file": "set_b/by_text.xlsx", "source_row": 2,
                               "column": "pts", "issue": "points_code_mismatch"}]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [("points\nin  file", "points in file"), ("\xa0rater\xa0", "rater"), (None, "")],
+    ids=["line-break-and-double-space", "non-breaking-spaces", "empty"],
+)
+def test_normalise_header_collapses_whitespace(value: object, expected: str) -> None:
+    """Turns line breaks, non-breaking spaces and repeated spaces into single spaces."""
+    name = normalise_header(value)
+
+    assert name == expected
+
+
+def test_header_with_line_break_still_matches(toy: dict[str, object], tmp_path: Path) -> None:
+    """Finds a configured column whose header cell has a line break and other case."""
+    source = toy["data"] / "set_b/by_text.xlsx"  # type: ignore[operator]
+    wb = openpyxl.load_workbook(source)
+    wb.active.cell(row=1, column=3).value = "PTS\n"
+    (tmp_path / "set_b").mkdir()
+    wb.save(tmp_path / "set_b/by_text.xlsx")
+    config = load_config(toy["config"])  # type: ignore[arg-type]
+    spec = next(s for s in config.files if s.set_id == "set_b")
+
+    result = harmonise.harmonise_file(tmp_path, spec, config)
+
+    assert result.issues == []
+
+
+def test_missing_column_skips_the_file_and_keeps_going(toy: dict[str, object], tmp_path: Path) -> None:
+    """Reports a file without a configured column as skipped, harmonises the others, returns 1."""
+    data = tmp_path / "data"
+    for name in ("set_a/by_code.xlsx", "set_b/by_text.xlsx"):
+        wb = openpyxl.load_workbook(toy["data"] / name)  # type: ignore[operator]
+        if name.startswith("set_b"):
+            wb.active.cell(row=1, column=3).value = "renamed"
+        (data / name).parent.mkdir(parents=True, exist_ok=True)
+        wb.save(data / name)
+    printed = io.StringIO()
+
+    with contextlib.redirect_stdout(printed):
+        code = harmonise.main(["--config", str(toy["config"]), "--root", str(data), "--out", str(tmp_path / "out")])
+
+    assert (code, "SKIPPED: no column for points ('pts'); header: rater | label | renamed | stored") == (
+        1, next(line.split(": ", 1)[1] for line in printed.getvalue().splitlines() if "SKIPPED" in line))

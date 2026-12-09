@@ -30,6 +30,11 @@ OUTPUT_COLUMNS = [
 ]
 FIELDS = ("rater_id", "criterion_code", "criterion_text", "points", "file_code", "country", "centre")
 TOLERANCE = 1e-9
+MAX_SHOWN_HEADER = 40
+
+
+class LayoutError(ValueError):
+    """Signals that a workbook does not match its config entry (missing sheet or column)."""
 
 
 class RowIssue(Exception):
@@ -293,24 +298,49 @@ def fill_of(cell: object) -> str:
     return color
 
 
+def normalise_header(value: object) -> str:
+    """Returns a header name with every run of whitespace (line breaks, non-breaking spaces) as one space."""
+    return " ".join(str(value).split()) if value is not None else ""
+
+
+def shown_header(name: str) -> str:
+    """Returns a header name for messages, hiding long cells that may hold data."""
+    return name if len(name) <= MAX_SHOWN_HEADER else f"<text, {len(name)} chars>"
+
+
+def column_positions(header: list[str], spec: FileSpec) -> dict[str, int]:
+    """Maps each configured field to its column, comparing normalised names case-insensitively.
+
+    Raises:
+        LayoutError: If a configured column is missing; the message lists the sheet's header.
+    """
+    folded = [h.casefold() for h in header]
+    positions = {}
+    for field, name in spec.columns.items():
+        wanted = normalise_header(name).casefold()
+        if wanted not in folded:
+            shown = " | ".join(shown_header(h) for h in header)
+            raise LayoutError(f"no column for {field} ({name!r}); header: {shown}")
+        positions[field] = folded.index(wanted)
+    return positions
+
+
 def iter_rows(path: Path, spec: FileSpec) -> Iterator[tuple[int, dict[str, object], str]]:
     """Yields (sheet row number, {field: value}, fill colour of the first cell) for each data row.
 
     Raises:
-        ValueError: If the sheet lacks a configured column.
+        LayoutError: If the sheet or a configured column is missing.
     """
     import openpyxl  # lazy: config parsing works without it
 
     wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
     try:
+        if spec.sheet and spec.sheet not in wb.sheetnames:
+            raise LayoutError(f"no sheet {spec.sheet!r}; sheets: {' | '.join(wb.sheetnames)}")
         ws = wb[spec.sheet] if spec.sheet else wb.worksheets[0]
         rows = ws.iter_rows()
-        header = [clean_text(c.value) if c.value is not None else "" for c in next(rows, ())]
-        position = {}
-        for field, name in spec.columns.items():
-            if name not in header:
-                raise ValueError(f"{spec.path}: column for {field} not found in the header")
-            position[field] = header.index(name)
+        header = [normalise_header(c.value) for c in next(rows, ())]
+        position = column_positions(header, spec)
         for number, row in enumerate(rows, start=2):
             if all(c.value is None for c in row):
                 continue
@@ -369,26 +399,33 @@ def write_csv(path: Path, rows: list[dict[str, object]], columns: list[str]) -> 
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Harmonises every configured file; returns 1 if any row had an issue."""
+    """Harmonises every configured file; returns 1 if a file was skipped or a row had an issue."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=Path, required=True, help="private TOML layout config")
     ap.add_argument("--root", type=Path, required=True, help="folder the config's file paths start from")
     ap.add_argument("--out", type=Path, default=Path("outputs/harmonised"))
     args = ap.parse_args(argv)
     config = load_config(args.config)
-    all_rows, all_issues, lines = [], [], []
+    all_rows, all_issues, lines, skipped = [], [], [], 0
     for spec in config.files:
-        result = harmonise_file(args.root, spec, config)
+        try:
+            result = harmonise_file(args.root, spec, config)
+        except (LayoutError, FileNotFoundError) as err:
+            skipped += 1
+            reason = "file not found" if isinstance(err, FileNotFoundError) else str(err)
+            lines.append(f"- {spec.level} {spec.year} ({spec.set_id}): SKIPPED: {reason}")
+            continue
         all_rows += result.rows
         all_issues += result.issues
         lines += summary_lines(spec, result)
     args.out.mkdir(parents=True, exist_ok=True)
     write_csv(args.out / "ratings.csv", all_rows, OUTPUT_COLUMNS)
     write_csv(args.out / "issues.csv", all_issues, ["source_file", "source_row", "column", "issue"])
-    print(f"# Harmonised {len(all_rows)} ratings from {len(config.files)} files; {len(all_issues)} issues")
+    print(f"# Harmonised {len(all_rows)} ratings from {len(config.files) - skipped} of "
+          f"{len(config.files)} files; {skipped} files skipped; {len(all_issues)} row issues")
     print("\n".join(lines))
     print(f"\nSaved to {args.out}/ratings.csv and {args.out}/issues.csv")
-    return 1 if all_issues else 0
+    return 1 if all_issues or skipped else 0
 
 
 if __name__ == "__main__":
