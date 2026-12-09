@@ -1,0 +1,35 @@
+# --- private / confidential (never public) ---
+docs/
+project_knowledge.md
+CLAUDE.md
+.claude/
+
+# --- real / raw data never in repo ---
+data/raw*
+data/real*
+# public corpora: re-download, do not commit
+data/external/
+*.csv
+*.xlsx
+!data/synthetic/**
+
+# --- former public sandbox (MERLIN + simulated rater pool): kept locally only ---
+data/merlin_de/
+data/simulated/
+data/LICENSE.md
+DATA.md
+EXPERIMENTS.md
+scripts/prepare_merlin.py
+scripts/simulate_raters.py
+tests/test_prepare_merlin.py
+
+# --- environment / build ---
+.venv/
+__pycache__/
+*.pyc
+.env
+outputs/
+*.ckpt
+*.safetensors
+*.bin
+.DS_Store
