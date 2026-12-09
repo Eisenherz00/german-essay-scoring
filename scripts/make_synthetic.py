@@ -23,6 +23,10 @@ task_line with {task} and {minutes}, minutes: one per task), it also writes each
 [[tasks.files]] sheet: the header lines, then per task its start line and about 40
 random words.
 
+If the config has a [documents] table, it also writes each [[documents.files]] entry
+as a one-page PDF of DOCUMENT_WORDS random words; files of the same kind and level
+get the same text, as reference documents reused across sets do.
+
 Quirks a [[files]] entry may list: "zero_as_token" (writes the first zero token
 instead of 0), "id_as_padded_text" (writes ids as text with spaces and
 non-breaking spaces).
@@ -46,6 +50,7 @@ FLAG_CUT = 0.8
 FIRST_RATER_ID = 1000
 ESSAY_WORDS = 100
 TASK_WORDS = 40
+DOCUMENT_WORDS = 300
 WORDS_PER_LINE = 12
 WORD_LIST = (
     "ich du wir ihr sie und aber weil dass sehr gern heute gestern morgen bald leider "
@@ -218,6 +223,17 @@ def write_task_sheets(config_path: Path, config: Config, out: Path, rng: random.
     return written
 
 
+def write_documents(config_path: Path, config: Config, out: Path) -> int:
+    """Writes one synthetic PDF per [[documents.files]] entry; returns how many it wrote."""
+    documents = tomllib.loads(config_path.read_text(encoding="utf-8")).get("documents", {})
+    levels = {spec.set_id: spec.level for spec in config.files}
+    for entry in documents.get("files", []):
+        same_text = random.Random(f"{entry['kind']}-{levels.get(entry['set_id'], '')}")
+        lines = fake_essay(same_text, DOCUMENT_WORDS)
+        write_text_pdf(out / documents["subdir"] / entry["set_id"] / entry["path"], lines)
+    return len(documents.get("files", []))
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Writes one synthetic workbook per configured file, and essay PDFs if configured."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -236,8 +252,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         write_workbook(args.out / spec.path, spec, rows)
     essays = write_essays(args.config, config, args.out, rng)
     sheets = write_task_sheets(args.config, config, args.out, rng)
-    print(f"Wrote {len(config.files)} synthetic workbooks, {essays} essay PDFs and {sheets} task sheets "
-          f"under {args.out}/")
+    documents = write_documents(args.config, config, args.out)
+    print(f"Wrote {len(config.files)} synthetic workbooks, {essays} essay PDFs, {sheets} task sheets "
+          f"and {documents} documents under {args.out}/")
     return 0
 
 

@@ -31,6 +31,8 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from show_pdf import page_texts
+
 OUTPUT_COLUMNS = ["level", "set_id", "task", "performance", "source_file", "pages", "words",
                   "header_lines", "text"]
 MAX_LISTED_FILES = 20
@@ -66,9 +68,7 @@ def load_layout(path: Path) -> EssayLayout:
 
 def pdf_pages(path: Path) -> list[str]:
     """Returns the text layer of every page of a PDF."""
-    from pypdf import PdfReader  # lazy: the module imports without pypdf
-
-    return [page.extract_text() or "" for page in PdfReader(path).pages]
+    return page_texts(path)
 
 
 def essay_text(pages: list[str], layout: EssayLayout) -> tuple[str, bool]:

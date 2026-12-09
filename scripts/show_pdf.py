@@ -8,6 +8,7 @@ Usage:
 """
 
 import argparse
+import logging
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -23,6 +24,10 @@ def page_texts(path: Path) -> list[str]:
         One string per page; empty for a page without a text layer.
     """
     from pypdf import PdfReader  # lazy: the module imports without pypdf
+
+    # pypdf warns about fonts it would parse better with fontTools; the files carry
+    # ToUnicode maps, so the text is right and the warnings only flood the terminal.
+    logging.getLogger("pypdf").setLevel(logging.ERROR)
 
     return [page.extract_text() or "" for page in PdfReader(path).pages]
 
