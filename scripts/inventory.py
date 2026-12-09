@@ -10,12 +10,16 @@ Lists every file and profiles every xlsx sheet WITHOUT printing cell contents:
 Text cells are never printed, only their count and length. ID-like columns
 (rater, tester, candidate, name, country, centre, ...) get counts only.
 Long header cells (possible text in row 1) are replaced by "<text, N chars>".
-Check file names before you paste the output anywhere: they are printed as-is.
+E-mail addresses and digit runs of 5+ digits in sheet and column names are masked.
+
+File and folder names are pseudonymised in the printed summary by default
+(D01/F001.pdf, ...); the mapping to the real names is only in files.csv,
+which stays on the server. Use --real-names to print the real names.
 
 Usage (on the data server; data-specific patterns are passed as options,
 so nothing about the private data's layout lives in this public repo):
     python scripts/inventory.py <data_dir> --out outputs/inventory \
-        [--file-pattern REGEX] [--count-equal COLUMN=VALUE ...]
+        [--file-pattern REGEX] [--count-equal COLUMN=VALUE ...] [--real-names]
 
 Writes files.csv, sheets.csv, columns.csv to --out and prints a summary.
 Needs openpyxl for xlsx profiling; without it, xlsx files are only listed.
@@ -42,6 +46,8 @@ ID_LIKE = re.compile(
     r"(^|_|\s)id($|_|\s)",
     re.IGNORECASE,
 )
+EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.-]+")
+LONG_NUMBER = re.compile(r"\d{5,}")
 
 
 @dataclass
@@ -52,6 +58,8 @@ class FileInfo:
     size_kb: float
     pages: int | None = None
     matches_pattern: bool = False
+    display: str = ""  # pseudonym shown in the summary, e.g. D01/F001.pdf
+    folder_display: str = ""
 
 
 @dataclass
@@ -81,6 +89,11 @@ class ColumnProfile:
     count_equal: dict[str, int] = field(default_factory=dict)  # {"value": n_rows}
 
 
+def mask_text(text: str) -> str:
+    """Mask e-mail addresses and long digit runs (IDs); 4-digit years survive."""
+    return LONG_NUMBER.sub("<num>", EMAIL.sub("<email>", text))
+
+
 def safe_header(value: Any, index: int) -> str:
     """Return a column name that cannot leak a text cell from row 1."""
     if value is None or str(value).strip() == "":
@@ -88,7 +101,21 @@ def safe_header(value: Any, index: int) -> str:
     text = str(value).strip().replace("\n", " ")
     if len(text) > MAX_HEADER_LEN:
         return f"<text, {len(text)} chars>"
-    return text
+    return mask_text(text)
+
+
+def assign_display_names(files: list[FileInfo], real_names: bool = False) -> None:
+    """Fill FileInfo.display / folder_display: pseudonyms unless real_names."""
+    folders = sorted({f.folder for f in files})
+    folder_ids = {d: d if real_names or d == "." else f"D{i:02d}"
+                  for i, d in enumerate((d for d in folders if d != "."), start=1)}
+    folder_ids.setdefault(".", ".")
+    for folder in folders:
+        in_folder = [f for f in files if f.folder == folder]
+        for i, f in enumerate(in_folder, start=1):
+            f.folder_display = folder_ids[folder]
+            f.display = f.path if real_names else (
+                f"F{i:03d}{f.ext}" if folder == "." else f"{folder_ids[folder]}/F{i:03d}{f.ext}")
 
 
 def is_id_like(column: str) -> bool:
@@ -187,11 +214,11 @@ def profile_xlsx(path: Path, rel: str, count_equal: dict[str, list[str]] | None 
             for vals in col_values:  # pad short rows
                 vals.extend([None] * (n_rows - len(vals)))
             sheets.append(SheetInfo(
-                rel, ws.title, n_rows, len(header), " | ".join(header),
+                rel, mask_text(ws.title), n_rows, len(header), " | ".join(header),
                 "; ".join(f"{k}:{v}" for k, v in fills.most_common()),
             ))
             columns.extend(
-                profile_column(rel, ws.title, h, v, (count_equal or {}).get(h, ()))
+                profile_column(rel, mask_text(ws.title), h, v, (count_equal or {}).get(h, ()))
                 for h, v in zip(header, col_values))
     finally:
         wb.close()
@@ -237,24 +264,28 @@ def write_csv(path: Path, rows: Iterable[Any]) -> None:
 
 
 def summary(files: list[FileInfo], sheets: list[SheetInfo], columns: list[ColumnProfile],
-            skipped: list[str]) -> str:
-    lines = [f"# Inventory: {len(files)} files, {len(sheets)} xlsx sheets", ""]
+            skipped: list[str], pseudonymised: bool = True) -> str:
+    shown = {f.path: f.display or f.path for f in files}
+    lines = [f"# Inventory: {len(files)} files, {len(sheets)} xlsx sheets"]
+    if pseudonymised:
+        lines.append("(file and folder names pseudonymised; real names only in files.csv)")
+    lines.append("")
     lines.append("## Files by extension")
     for ext, n in Counter(f.ext or "<none>" for f in files).most_common():
         lines.append(f"- {ext}: {n}")
     lines += ["", "## Per folder (files / files matching --file-pattern / xlsx)"]
     for folder in sorted({f.folder for f in files}):
         fs = [f for f in files if f.folder == folder]
-        lines.append(f"- {folder}: {len(fs)} / {sum(f.matches_pattern for f in fs)}"
-                     f" / {sum(f.ext == '.xlsx' for f in fs)}")
+        lines.append(f"- {fs[0].folder_display or folder}: {len(fs)} / "
+                     f"{sum(f.matches_pattern for f in fs)} / {sum(f.ext == '.xlsx' for f in fs)}")
     lines += ["", "## xlsx sheets (rows x cols; fill colours of data rows)"]
     for s in sheets:
-        lines.append(f"- {s.file} [{s.sheet}]: {s.n_rows} x {s.n_cols}; fills: {s.fill_counts}")
+        lines.append(f"- {shown[s.file]} [{s.sheet}]: {s.n_rows} x {s.n_cols}; fills: {s.fill_counts}")
         lines.append(f"    columns: {s.header}")
     counted = [c for c in columns if c.count_equal]
     if counted:
         lines += ["", "## Rows per --count-equal value"]
-        lines += [f"- {c.file} [{c.sheet}] {c.column}: "
+        lines += [f"- {shown[c.file]} [{c.sheet}] {c.column}: "
                   + "; ".join(f"={k}: {n}" for k, n in c.count_equal.items()) for c in counted]
     if skipped:
         lines += ["", "## Not profiled"] + [f"- {s}" for s in skipped]
@@ -269,6 +300,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--file-pattern", help="regex on file names; matches are counted per folder")
     ap.add_argument("--count-equal", action="append", default=[], metavar="COLUMN=VALUE",
                     help="count rows where COLUMN equals VALUE (repeatable)")
+    ap.add_argument("--real-names", action="store_true",
+                    help="print real file/folder names instead of pseudonyms")
     args = ap.parse_args(argv)
     if not args.root.is_dir():
         ap.error(f"not a directory: {args.root}")
@@ -282,6 +315,7 @@ def main(argv: list[str] | None = None) -> int:
     args.out.mkdir(parents=True, exist_ok=True)
 
     files = scan_files(args.root, file_pattern)
+    assign_display_names(files, args.real_names)
     sheets: list[SheetInfo] = []
     columns: list[ColumnProfile] = []
     skipped: list[str] = []
@@ -296,17 +330,17 @@ def main(argv: list[str] | None = None) -> int:
             try:
                 s, c = profile_xlsx(args.root / f.path, f.path, count_equal)
             except Exception as exc:  # keep going; report the error type only
-                skipped.append(f"{f.path} ({type(exc).__name__})")
+                skipped.append(f"{f.display} ({type(exc).__name__})")
                 continue
             sheets += s
             columns += c
         elif f.ext in (".xls", ".xlsm", ".csv", ".docx", ".doc"):
-            skipped.append(f"{f.path} (type {f.ext} listed only)")
+            skipped.append(f"{f.display} (type {f.ext} listed only)")
 
     write_csv(args.out / "files.csv", files)
     write_csv(args.out / "sheets.csv", sheets)
     write_csv(args.out / "columns.csv", columns)
-    print(summary(files, sheets, columns, skipped))
+    print(summary(files, sheets, columns, skipped, pseudonymised=not args.real_names))
     print(f"\nCSVs written to {args.out}/")
     return 0
 

@@ -30,8 +30,9 @@ uv run python scripts/inventory.py <data_dir> --out outputs/inventory
 
 Without uv: `python3 -m venv .venv && .venv/bin/pip install openpyxl pytest`.
 
-`inventory.py` prints a summary that contains no cell contents. File names are printed as they are,
-so check them before you share the output. Run `python scripts/inventory.py --help` for the options.
+`inventory.py` prints a summary that contains no cell contents. File and folder names are pseudonymised
+(`D01/F001.pdf`); the real names are only in `files.csv`, which stays on the server. Check the column
+names before you share the summary. Run `python scripts/inventory.py --help` for the options.
 
 ## Licence
 
