@@ -69,3 +69,20 @@ def test_same_letters_in_order(left: str, right: str, expected: bool) -> None:
     same = check_data.same_letters_in_order(left, right)
 
     assert same is expected
+
+
+def test_swapped_reference_essays_fit_better_in_the_other_order() -> None:
+    """Finds the order that undoes a swap of two essays in the reference."""
+    raters = [rating("1", "0"), rating("2", "4")]
+    reference = [rating("1", "4", reference="1"), rating("2", "0", reference="1")]
+
+    lines = check_data.order_lines(raters + reference)
+
+    assert "mean distance as given 4.00, best 0.00 with order 2,1" in lines[0]
+
+
+def test_reading_difference_counts_letters_in_only_one_reading() -> None:
+    """Counts the letters that each reading has alone."""
+    difference = check_data.reading_difference("a b c", "a b x y")
+
+    assert difference.startswith("letters 3, only in stored order 1, only in page order 2")
