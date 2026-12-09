@@ -13,7 +13,8 @@ The layout comes from the [tasks] table of the private TOML config:
     path = "<file name inside the set folder>"
 
 A task's text runs from its start line to the next start line or the end of the sheet;
-the start line itself is kept out of the text. Each output row is one task: level,
+the start line itself is kept out of the text. Lines are read in the order they stand on
+the page, which can differ from the order the PDF stores them in. Each output row is one task: level,
 set_id, task, minutes, words, source_file, text.
 
 tasks.csv, written to --out, holds the task prompts: it stays on the server.
@@ -34,7 +35,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-from extract_essays import pdf_pages
+from show_pdf import layout_page_texts
 
 OUTPUT_COLUMNS = ["level", "set_id", "task", "minutes", "words", "source_file", "text"]
 
@@ -80,13 +81,8 @@ class Sheet:
 
 
 def trim(lines: list[str]) -> str:
-    """Joins lines after dropping blank lines at both ends."""
-    start, end = 0, len(lines)
-    while start < end and not lines[start].strip():
-        start += 1
-    while end > start and not lines[end - 1].strip():
-        end -= 1
-    return "\n".join(lines[start:end])
+    """Joins lines, dropping blank lines at both ends and keeping one of several in a row."""
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
 
 
 def split_sheet(pages: list[str], layout: TaskLayout) -> Sheet:
@@ -99,7 +95,7 @@ def split_sheet(pages: list[str], layout: TaskLayout) -> Sheet:
     Returns:
         The tasks with their minutes and text, and counts of dropped and stray lines.
     """
-    lines = [line.rstrip() for page in pages for line in page.splitlines()]
+    lines = [" ".join(line.split()) for page in pages for line in page.splitlines()]
     kept = [line for line in lines if not layout.header_pattern.match(line)]
     body: dict[int, list[str]] = defaultdict(list)
     minutes: dict[int, int | None] = {}
@@ -156,7 +152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     rows, lines = [], []
     for set_id, name in layout.files:
         path = args.root / layout.subdir / set_id / name
-        sheet = split_sheet(pdf_pages(path), layout) if path.is_file() else None
+        sheet = split_sheet(layout_page_texts(path), layout) if path.is_file() else None
         lines.append(sheet_line(set_id, sheet, rated.get(set_id, set()) if rated is not None else None))
         level = layout.level_pattern.search(set_id)
         for task, (minutes, text) in (sheet.tasks.items() if sheet else []):

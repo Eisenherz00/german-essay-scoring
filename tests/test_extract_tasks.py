@@ -4,6 +4,7 @@ import contextlib
 import csv
 import io
 import re
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +12,8 @@ import extract_tasks
 import harmonise
 import make_synthetic
 from extract_tasks import TaskLayout, split_sheet
+from pdf_helpers import write_pdf
+from show_pdf import layout_page_texts
 
 TOY_CONFIG = """
 reference_id = "0"
@@ -126,3 +129,16 @@ def test_missing_file_is_reported_not_raised() -> None:
     line = extract_tasks.sheet_line("s", None, {1})
 
     assert line == "- s: file not found"
+
+
+def test_text_stored_out_of_order_goes_to_the_task_it_stands_under(tmp_path: Path) -> None:
+    """Assigns text by its place on the page when the PDF stores both start lines first."""
+    pdf = tmp_path / "sheet.pdf"
+    write_pdf(pdf, b"".join(
+        b"BT /F1 10 Tf 1 0 0 1 %d %d Tm (%s) Tj ET " % cell
+        for cell in [(50, 160, b"Task 1"), (50, 80, b"Task 2"), (50, 60, b"second"),
+                     (50, 140, b"first"), (150, 140, b"aside")]))
+
+    sheet = split_sheet(layout_page_texts(pdf), LAYOUT)
+
+    assert sheet.tasks == {1: (None, "first aside"), 2: (None, "second")}
