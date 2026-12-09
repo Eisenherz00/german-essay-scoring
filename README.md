@@ -11,7 +11,9 @@ project's data server. Never commit data, model outputs that contain text, or no
 scripts/
   inventory.py    privacy-safe inventory and format probe of a data folder (no cell contents)
   harmonise.py    turns rating workbooks of several layouts into one long table (layout from a private config)
-  make_synthetic.py  writes random workbooks in the configured layout, for development
+  make_synthetic.py  writes random workbooks (and essay PDFs) in the configured layout, for development
+  extract_essays.py   extracts essay texts from one-essay-per-file PDFs into one table
+  show_pdf.py     prints a PDF's text page by page, for a person to read on the server
   check_staged.py pre-commit hook: blocks commits that contain a term from a private denylist
 tests/            unit tests
 ```

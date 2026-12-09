@@ -1,0 +1,117 @@
+"""Tests for scripts/extract_essays.py on synthetic essay PDFs of a neutral toy layout."""
+
+import contextlib
+import io
+from pathlib import Path
+
+import pytest
+
+import extract_essays
+import harmonise
+import make_synthetic
+from extract_essays import EssayLayout, essay_text, load_layout
+
+TOY_CONFIG = """
+reference_id = "0"
+text_pattern = '^(?P<task>\\d)(?P<performance>\\d)(?P<criterion>\\w+)$'
+
+[scales.wide]
+file_codes = [0, 5, 10, 15, 20]
+points = [0, 2.5, 5, 7.5, 10]
+
+[[code_blocks]]
+level = "L1"
+first_code = 100
+tasks = [1, 2]
+performances = [1, 2, 3]
+criteria = ["alpha", "beta"]
+
+[[scale_rules]]
+level = "L1"
+tasks = [1, 2]
+criteria = ["alpha", "beta"]
+scale = "wide"
+
+[[files]]
+path = "ratings/set_a.xlsx"
+level = "L1"
+year = 2020
+set_id = "L1_set_a"
+criterion_source = "code"
+[files.columns]
+rater_id = "rater"
+criterion_code = "crit"
+file_code = "stored"
+
+[essays]
+subdir = "essays"
+file_pattern = 'Task\\s*(?P<task>\\d+)_Example\\s*(?P<performance>\\d+)\\.pdf$'
+heading_pattern = '^\\s*Task \\d+ Example \\d+\\s*$'
+level_pattern = '^(?P<level>L\\d)_'
+
+[essays.synthetic.L1]
+file = "Task {task}_Example {performance}.pdf"
+heading = "Task {task} Example {performance}"
+"""
+ESSAYS = 2 * 3  # tasks x performances
+
+
+@pytest.fixture(scope="module")
+def toy(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+    """Writes synthetic workbooks and essay PDFs, harmonises and extracts them."""
+    base = tmp_path_factory.mktemp("toy")
+    config = base / "config.toml"
+    config.write_text(TOY_CONFIG, encoding="utf-8")
+    data, out = base / "data", base / "out"
+    (data / "essays" / "notes.pdf").parent.mkdir(parents=True)
+    make_synthetic.write_text_pdf(data / "essays" / "notes.pdf", ["not an essay"])
+    with contextlib.redirect_stdout(io.StringIO()):
+        make_synthetic.main(["--config", str(config), "--out", str(data), "--raters", "3"])
+        harmonise.main(["--config", str(config), "--root", str(data), "--out", str(out)])
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        extract_essays.main(["--config", str(config), "--root", str(data),
+                             "--ratings", str(out / "ratings.csv"), "--out", str(out)])
+    result = extract_essays.extract(data, load_layout(config))
+    return {"result": result, "printed": printed.getvalue()}
+
+
+def test_every_synthetic_essay_is_extracted(toy: dict[str, object]) -> None:
+    """Finds one essay per task and performance, with its keys taken from folder and file name."""
+    keys = sorted((e["level"], e["set_id"], e["task"], e["performance"])
+                  for e in toy["result"].essays)  # type: ignore[union-attr]
+
+    assert keys == [("L1", "L1_set_a", t, p) for t in (1, 2) for p in (1, 2, 3)]
+
+
+def test_extracted_text_drops_the_heading_and_keeps_umlauts(toy: dict[str, object]) -> None:
+    """Removes the heading line and keeps the roughly 100 words of German text intact."""
+    essays = toy["result"].essays  # type: ignore[union-attr]
+
+    assert ([(e["heading_found"], e["words"], "Example" in str(e["text"])) for e in essays]
+            == [(1, make_synthetic.ESSAY_WORDS, False)] * ESSAYS)
+
+
+def test_summary_links_essays_to_ratings_and_lists_unmatched_files(toy: dict[str, object]) -> None:
+    """Reports that every essay has ratings and names the PDF that does not match the pattern."""
+    printed = str(toy["printed"])
+
+    assert ("- link to ratings: essays with ratings 6/6; rated items without an essay 0" in printed
+            and "    notes.pdf" in printed)
+
+
+@pytest.mark.parametrize(
+    ("pages", "expected"),
+    [(["Task 1 Example 2\nfirst line\nsecond line"], ("first line\nsecond line", True)),
+     (["\n  first line  \n\n", "second page\n"], ("  first line\n\nsecond page", False))],
+    ids=["heading-dropped", "no-heading-blank-edges-trimmed"],
+)
+def test_essay_text_cleans_lines(pages: list[str], expected: tuple[str, bool]) -> None:
+    """Drops heading lines and blank edges, strips line ends and joins pages."""
+    layout = EssayLayout(subdir="", file_pattern=extract_essays.re.compile("x"),
+                         heading_pattern=extract_essays.re.compile(r"^Task \d+ Example \d+$"),
+                         level_pattern=extract_essays.re.compile("x"))
+
+    text = essay_text(pages, layout)
+
+    assert text == expected

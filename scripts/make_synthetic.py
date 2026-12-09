@@ -12,6 +12,11 @@ round(reference + s_r + Normal(0, NOISE_SD)) clipped to 0..4. Raters with
 |s_r| > FLAG_CUT are coloured as too lenient or too strict. Each file also gets one
 rater who appears twice and one rater who skips the last task.
 
+If the config has an [essays] table with [essays.synthetic.LEVEL] tables (keys: file,
+heading; templates with {task} and {performance}), it also writes one one-page PDF
+per item and set, under <out>/<essays.subdir>/<set_id>/, holding the heading line and
+about 100 random German words (with umlauts and sharp s).
+
 Quirks a [[files]] entry may list: "zero_as_token" (writes the first zero token
 instead of 0), "id_as_padded_text" (writes ids as text with spaces and
 non-breaking spaces).
@@ -23,6 +28,7 @@ Usage:
 import argparse
 import random
 import sys
+import tomllib
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -32,6 +38,14 @@ SEVERITY_SD = 0.6
 NOISE_SD = 0.7
 FLAG_CUT = 0.8
 FIRST_RATER_ID = 1000
+ESSAY_WORDS = 100
+WORDS_PER_LINE = 12
+WORD_LIST = (
+    "ich du wir ihr sie und aber weil dass sehr gern heute gestern morgen bald leider "
+    "Liebe Grüße über schön Straße möchte Familie Freund Freundin Arbeit Stadt Wetter "
+    "Zeit hoffentlich Wochenende Geburtstag Einladung Fußball Küche Bücher Österreich "
+    "Ärger fährt läuft müssen können größer weiß Schüler Mädchen Frühstück"
+).split()
 
 
 def items_of(spec: FileSpec, config: Config) -> list[tuple[int, Item]]:
@@ -125,8 +139,60 @@ def write_workbook(path: Path, spec: FileSpec, rows: list[tuple[list[object], st
     wb.save(path)
 
 
+def pdf_literal(text: str) -> bytes:
+    """Encodes text as a PDF literal string in WinAnsi (cp1252) encoding."""
+    raw = text.encode("cp1252")
+    return b"(" + raw.replace(b"\\", b"\\\\").replace(b"(", b"\\(").replace(b")", b"\\)") + b")"
+
+
+def write_text_pdf(path: Path, lines: list[str]) -> None:
+    """Writes a one-page PDF with a text layer holding the given lines."""
+    from pypdf import PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=595, height=842)
+    font = DictionaryObject({
+        NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"),
+        NameObject("/BaseFont"): NameObject("/Helvetica"),
+        NameObject("/Encoding"): NameObject("/WinAnsiEncoding"),
+    })
+    page[NameObject("/Resources")] = DictionaryObject(
+        {NameObject("/Font"): DictionaryObject({NameObject("/F1"): font})})
+    body = b" T* ".join(pdf_literal(line) + b" Tj" for line in lines)
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT /F1 11 Tf 15 TL 60 780 Td " + body + b" ET")
+    page.replace_contents(stream)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("wb") as fh:
+        writer.write(fh)
+
+
+def fake_essay(rng: random.Random) -> list[str]:
+    """Returns about ESSAY_WORDS random German words, broken into lines."""
+    words = [rng.choice(WORD_LIST) for _ in range(ESSAY_WORDS)]
+    return [" ".join(words[i:i + WORDS_PER_LINE]) for i in range(0, len(words), WORDS_PER_LINE)]
+
+
+def write_essays(config_path: Path, config: Config, out: Path, rng: random.Random) -> int:
+    """Writes one synthetic essay PDF per item and set; returns how many it wrote."""
+    essays = tomllib.loads(config_path.read_text(encoding="utf-8")).get("essays", {})
+    templates = essays.get("synthetic", {})
+    sets = sorted({(spec.set_id, spec.level) for spec in config.files})
+    written = 0
+    for set_id, level in sets:
+        if level not in templates:
+            continue
+        keys = sorted({(i.task, i.performance) for i in config.code_items.values() if i.level == level})
+        for task, performance in keys:
+            names = {k: v.format(task=task, performance=performance) for k, v in templates[level].items()}
+            write_text_pdf(out / essays["subdir"] / set_id / names["file"], [names["heading"], *fake_essay(rng)])
+            written += 1
+    return written
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """Writes one synthetic workbook per configured file."""
+    """Writes one synthetic workbook per configured file, and essay PDFs if configured."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=Path, required=True)
     ap.add_argument("--out", type=Path, required=True, help="root folder for the synthetic files")
@@ -141,7 +207,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             references[spec.set_id] = {code: rng.randrange(5) for code, _ in items_of(spec, config)}
         rows = build_rows(spec, config, args.raters, rng, references[spec.set_id])
         write_workbook(args.out / spec.path, spec, rows)
-    print(f"Wrote {len(config.files)} synthetic workbooks under {args.out}/")
+    essays = write_essays(args.config, config, args.out, rng)
+    print(f"Wrote {len(config.files)} synthetic workbooks and {essays} essay PDFs under {args.out}/")
     return 0
 
 
