@@ -10,6 +10,9 @@ project's data server. Never commit data, model outputs that contain text, or no
 ```
 scripts/
   inventory.py    privacy-safe inventory and format probe of a data folder (no cell contents)
+  harmonise.py    turns rating workbooks of several layouts into one long table (layout from a private config)
+  make_synthetic.py  writes random workbooks in the configured layout, for development
+  check_staged.py pre-commit hook: blocks commits that contain a term from a private denylist
 tests/            unit tests
 ```
 
@@ -34,6 +37,26 @@ Without uv: `python3 -m venv .venv && .venv/bin/pip install openpyxl pytest`.
 (`D01/F001.pdf`); the real names are only in `files.csv`, which stays on the server. Check the column
 names before you share the summary; `--dump-max-rows` and `--docx-text` print real content of small
 code-book sheets and .docx files. Run `python scripts/inventory.py --help` for the options.
+
+## Private layout config
+
+The data layout (file names, sheets, columns, codes, scales) is confidential, so it lives in
+`private/config.toml`, which is gitignored; see `load_config` in `scripts/harmonise.py` for its keys.
+Synthetic data built from it also stays in `private/`.
+
+```bash
+uv run python scripts/make_synthetic.py --config private/config.toml --out private/synthetic
+uv run python scripts/harmonise.py --config private/config.toml --root private/synthetic --out private/out
+```
+
+On the data server, run `harmonise.py` with `--root` set to the data folder and `--out outputs/harmonised`.
+Its printed summary holds counts only; `issues.csv` names file, row, column and issue type, never values.
+
+Install the denylist hook once per clone (the denylist itself is `private/denylist.txt`):
+
+```bash
+printf '#!/bin/sh\nexec .venv/bin/python scripts/check_staged.py\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
+```
 
 ## Licence
 

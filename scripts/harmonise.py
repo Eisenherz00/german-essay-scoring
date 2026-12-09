@@ -1,0 +1,395 @@
+"""Harmonises rating workbooks of several layouts into one long table (run on the server).
+
+Every layout detail (files, sheets, column names, criterion codes, scales, fill
+colours, odd tokens) comes from a TOML config kept outside the repository; see
+`load_config` for its keys. Each output row is one rating: rater x item x criterion.
+
+Outputs, written to --out:
+- ratings.csv with OUTPUT_COLUMNS;
+- issues.csv with file, sheet row, column and issue type of every row that could
+  not be read; it never holds cell values.
+The printed summary holds counts only, so it is safe to share.
+
+Usage:
+    python scripts/harmonise.py --config private/config.toml --root <data_dir> --out outputs/harmonised
+"""
+
+import argparse
+import csv
+import re
+import sys
+import tomllib
+from collections import Counter
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+
+OUTPUT_COLUMNS = [
+    "level", "year", "set_id", "task", "performance", "criterion", "rater_id", "attempt",
+    "is_reference", "band", "points", "scale", "flag", "country", "centre", "source_file", "source_row",
+]
+FIELDS = ("rater_id", "criterion_code", "criterion_text", "points", "file_code", "country", "centre")
+TOLERANCE = 1e-9
+
+
+class RowIssue(Exception):
+    """Signals a row that cannot be harmonised; holds the issue type and the column."""
+
+    def __init__(self, kind: str, column: str = "") -> None:
+        super().__init__(kind)
+        self.kind = kind
+        self.column = column
+
+
+@dataclass(frozen=True, kw_only=True)
+class Scale:
+    """Holds one rating scale: the stored codes and the points of its ordered bands."""
+
+    name: str
+    file_codes: tuple[float, ...]
+    points: tuple[float, ...]
+
+
+@dataclass(frozen=True, kw_only=True)
+class Item:
+    """Identifies one rated unit: level, task, performance and criterion."""
+
+    level: str
+    task: int
+    performance: int
+    criterion: str
+
+
+@dataclass(frozen=True, kw_only=True)
+class FileSpec:
+    """Describes one workbook: where it is, which sheet, what it holds and its column names."""
+
+    path: str
+    sheet: str | None
+    level: str
+    year: int
+    set_id: str
+    criterion_source: str  # "code" or "text"
+    columns: dict[str, str]
+    quirks: tuple[str, ...]
+    fills: str  # "all", "flags_only" or "none"; used by make_synthetic.py
+
+
+@dataclass(frozen=True, kw_only=True)
+class Config:
+    """Holds the whole data layout read from the TOML config."""
+
+    reference_id: str
+    zero_tokens: frozenset[str]
+    missing_tokens: frozenset[str]
+    flags: dict[str, str]
+    scales: dict[str, Scale]
+    scale_of: dict[tuple[str, int, str], str]
+    code_items: dict[int, Item]
+    criteria: dict[str, tuple[str, ...]]
+    text_pattern: re.Pattern[str]
+    text_template: str
+    files: tuple[FileSpec, ...]
+
+
+def load_config(path: Path) -> Config:
+    """Reads the layout config.
+
+    Keys: reference_id, zero_tokens, missing_tokens, text_pattern (regex with groups
+    task, performance, criterion), text_template, [flags] (fill ARGB -> flag name),
+    [scales.NAME] (file_codes, points), [[code_blocks]] (level, first_code, tasks,
+    performances, criteria; codes run task-major, then performance, then criterion),
+    [[scale_rules]] (level, tasks, criteria, scale) and [[files]] (path, sheet, level,
+    year, set_id, criterion_source, quirks, fills, [files.columns] field -> header).
+
+    Args:
+        path: The TOML file.
+
+    Returns:
+        The parsed config.
+
+    Raises:
+        ValueError: If a file names an unknown field, source or scale.
+    """
+    raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    scales = {name: Scale(name=name, file_codes=tuple(map(float, s["file_codes"])),
+                          points=tuple(map(float, s["points"])))
+              for name, s in raw["scales"].items()}
+    code_items: dict[int, Item] = {}
+    criteria: dict[str, tuple[str, ...]] = {}
+    for block in raw["code_blocks"]:
+        criteria[block["level"]] = tuple(block["criteria"])
+        code = block["first_code"]
+        for task in block["tasks"]:
+            for performance in block["performances"]:
+                for criterion in block["criteria"]:
+                    code_items[code] = Item(level=block["level"], task=task,
+                                            performance=performance, criterion=criterion)
+                    code += 1
+    scale_of = {(rule["level"], task, criterion): rule["scale"]
+                for rule in raw["scale_rules"] for task in rule["tasks"] for criterion in rule["criteria"]}
+    if unknown := set(scale_of.values()) - set(scales):
+        raise ValueError(f"scale_rules name unknown scales: {sorted(unknown)}")
+    files = tuple(parse_file_spec(f) for f in raw["files"])
+    return Config(
+        reference_id=str(raw["reference_id"]),
+        zero_tokens=frozenset(raw.get("zero_tokens", [])),
+        missing_tokens=frozenset(raw.get("missing_tokens", [])),
+        flags=dict(raw.get("flags", {})),
+        scales=scales, scale_of=scale_of, code_items=code_items, criteria=criteria,
+        text_pattern=re.compile(raw["text_pattern"]),
+        text_template=raw.get("text_template", "{level}_{task}.{performance}: {criterion}"),
+        files=files,
+    )
+
+
+def parse_file_spec(raw: dict) -> FileSpec:
+    """Builds a FileSpec from one [[files]] table and checks its keys."""
+    columns = dict(raw["columns"])
+    if unknown := set(columns) - set(FIELDS):
+        raise ValueError(f"{raw['path']}: unknown column fields {sorted(unknown)}")
+    if raw["criterion_source"] not in ("code", "text"):
+        raise ValueError(f"{raw['path']}: criterion_source must be 'code' or 'text'")
+    return FileSpec(path=raw["path"], sheet=raw.get("sheet"), level=raw["level"], year=int(raw["year"]),
+                    set_id=raw["set_id"], criterion_source=raw["criterion_source"], columns=columns,
+                    quirks=tuple(raw.get("quirks", [])), fills=raw.get("fills", "all"))
+
+
+# --- cell parsing -------------------------------------------------------------
+
+def clean_text(value: object) -> str:
+    """Returns a cell as text with non-breaking spaces turned into spaces and edges stripped."""
+    return str(value).replace("\xa0", " ").strip()
+
+
+def parse_id(value: object) -> str:
+    """Returns an id as canonical text: integral numbers without ".0", text stripped."""
+    if isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    text = clean_text(value)
+    if re.fullmatch(r"\d+\.0", text):
+        return text[:-2]
+    return text
+
+
+def parse_optional_id(value: object, config: Config) -> str:
+    """Returns an optional id as canonical text, or "" when empty or a missing token."""
+    if value is None or clean_text(value) in config.missing_tokens:
+        return ""
+    return parse_id(value)
+
+
+def parse_number(value: object, config: Config, column: str) -> float | None:
+    """Parses a numeric cell, mapping zero tokens to 0 and missing tokens to None.
+
+    Raises:
+        RowIssue: If the cell is neither a number nor a known token.
+    """
+    if value is None:
+        return None
+    text = clean_text(value)
+    if text == "" or text in config.missing_tokens:
+        return None
+    if text in config.zero_tokens:
+        return 0.0
+    try:
+        return float(text.replace(",", "."))
+    except ValueError as err:
+        raise RowIssue("not_a_number", column) from err
+
+
+def band_of(value: float, levels: tuple[float, ...], kind: str, column: str) -> int:
+    """Returns the 0-based band whose level equals value.
+
+    Raises:
+        RowIssue: If value is not one of the levels.
+    """
+    for band, level in enumerate(levels):
+        if abs(level - value) < TOLERANCE:
+            return band
+    raise RowIssue(kind, column)
+
+
+# --- row harmonisation ----------------------------------------------------------
+
+def resolve_item(cells: dict[str, object], spec: FileSpec, config: Config) -> Item:
+    """Finds the item a row rates, from the criterion code or the criterion text.
+
+    Raises:
+        RowIssue: If the code or text is missing, unknown or of another level.
+    """
+    if spec.criterion_source == "code":
+        code = parse_number(cells.get("criterion_code"), config, spec.columns["criterion_code"])
+        item = config.code_items.get(int(code)) if code is not None else None
+        if item is None or item.level != spec.level:
+            raise RowIssue("unknown_criterion_code", spec.columns["criterion_code"])
+        return item
+    text = clean_text(cells.get("criterion_text") or "")
+    match = config.text_pattern.match(text)
+    if not match or match["criterion"] not in config.criteria.get(spec.level, ()):
+        raise RowIssue("unknown_criterion_text", spec.columns["criterion_text"])
+    return Item(level=spec.level, task=int(match["task"]), performance=int(match["performance"]),
+                criterion=match["criterion"])
+
+
+def resolve_band(cells: dict[str, object], spec: FileSpec, scale: Scale, config: Config) -> int:
+    """Returns the band from the points column, else from the stored code; checks they agree.
+
+    Raises:
+        RowIssue: If no score is present, a value is off the scale, or points and code disagree.
+    """
+    band_points = band_code = None
+    if "points" in spec.columns:
+        points = parse_number(cells.get("points"), config, spec.columns["points"])
+        if points is not None:
+            band_points = band_of(points, scale.points, "points_off_scale", spec.columns["points"])
+    if "file_code" in spec.columns:
+        code = parse_number(cells.get("file_code"), config, spec.columns["file_code"])
+        if code is not None:
+            band_code = band_of(code, scale.file_codes, "code_off_scale", spec.columns["file_code"])
+    if band_points is not None and band_code is not None and band_points != band_code:
+        raise RowIssue("points_code_mismatch", spec.columns["points"])
+    band = band_points if band_points is not None else band_code
+    if band is None:
+        raise RowIssue("missing_score", spec.columns.get("points", spec.columns.get("file_code", "")))
+    return band
+
+
+def harmonise_row(cells: dict[str, object], fill: str, spec: FileSpec, config: Config) -> dict[str, object]:
+    """Turns one sheet row into an output row (without attempt and source fields).
+
+    Raises:
+        RowIssue: If any part of the row cannot be read.
+    """
+    if cells.get("rater_id") is None or clean_text(cells["rater_id"]) == "":
+        raise RowIssue("missing_rater_id", spec.columns["rater_id"])
+    item = resolve_item(cells, spec, config)
+    scale_name = config.scale_of.get((item.level, item.task, item.criterion))
+    if scale_name is None:
+        raise RowIssue("no_scale_for_item")
+    scale = config.scales[scale_name]
+    band = resolve_band(cells, spec, scale, config)
+    if fill != "none" and fill not in config.flags:
+        raise RowIssue("unknown_fill")
+    rater_id = parse_id(cells["rater_id"])
+    return {
+        "level": item.level, "year": spec.year, "set_id": spec.set_id, "task": item.task,
+        "performance": item.performance, "criterion": item.criterion, "rater_id": rater_id,
+        "is_reference": int(rater_id == config.reference_id), "band": band,
+        "points": scale.points[band], "scale": scale.name, "flag": config.flags.get(fill, ""),
+        "country": parse_optional_id(cells.get("country"), config),
+        "centre": parse_optional_id(cells.get("centre"), config),
+    }
+
+
+# --- workbook reading -------------------------------------------------------------
+
+def fill_of(cell: object) -> str:
+    """Returns a cell's solid fill colour as ARGB text, or "none"."""
+    fill = getattr(cell, "fill", None)
+    color = getattr(getattr(fill, "fgColor", None), "rgb", None)
+    if not getattr(fill, "fill_type", None) or not isinstance(color, str):
+        return "none"
+    return color
+
+
+def iter_rows(path: Path, spec: FileSpec) -> Iterator[tuple[int, dict[str, object], str]]:
+    """Yields (sheet row number, {field: value}, fill colour of the first cell) for each data row.
+
+    Raises:
+        ValueError: If the sheet lacks a configured column.
+    """
+    import openpyxl  # lazy: config parsing works without it
+
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+    try:
+        ws = wb[spec.sheet] if spec.sheet else wb.worksheets[0]
+        rows = ws.iter_rows()
+        header = [clean_text(c.value) if c.value is not None else "" for c in next(rows, ())]
+        position = {}
+        for field, name in spec.columns.items():
+            if name not in header:
+                raise ValueError(f"{spec.path}: column for {field} not found in the header")
+            position[field] = header.index(name)
+        for number, row in enumerate(rows, start=2):
+            if all(c.value is None for c in row):
+                continue
+            cells = {f: row[i].value if i < len(row) else None for f, i in position.items()}
+            yield number, cells, fill_of(row[0]) if row else "none"
+    finally:
+        wb.close()
+
+
+@dataclass(frozen=True, kw_only=True)
+class FileResult:
+    """Holds the harmonised rows and the issues of one file."""
+
+    rows: list[dict[str, object]]
+    issues: list[dict[str, object]]
+    read: int
+
+
+def harmonise_file(root: Path, spec: FileSpec, config: Config) -> FileResult:
+    """Harmonises one workbook, numbering repeated ratings of the same rater and item as attempts."""
+    rows, issues, read = [], [], 0
+    attempts: Counter[tuple[str, int, int, str]] = Counter()
+    for number, cells, fill in iter_rows(root / spec.path, spec):
+        read += 1
+        try:
+            out = harmonise_row(cells, fill, spec, config)
+        except RowIssue as issue:
+            issues.append({"source_file": spec.path, "source_row": number,
+                           "column": issue.column, "issue": issue.kind})
+            continue
+        key = (str(out["rater_id"]), int(out["task"]), int(out["performance"]), str(out["criterion"]))
+        attempts[key] += 1
+        rows.append(out | {"attempt": attempts[key], "source_file": spec.path, "source_row": number})
+    return FileResult(rows=rows, issues=issues, read=read)
+
+
+def summary_lines(spec: FileSpec, result: FileResult) -> list[str]:
+    """Returns count-only summary lines for one file."""
+    raters = {r["rater_id"] for r in result.rows if not r["is_reference"]}
+    reference = sum(int(r["is_reference"]) for r in result.rows)
+    repeated = sum(1 for r in result.rows if int(r["attempt"]) > 1)
+    flags = Counter(str(r["flag"]) or "none" for r in result.rows)
+    kinds = Counter(str(i["issue"]) for i in result.issues)
+    line = (f"- {spec.level} {spec.year} ({spec.set_id}): read {result.read}, kept {len(result.rows)}, "
+            f"raters {len(raters)}, reference rows {reference}, repeated ratings {repeated}, "
+            f"flags {dict(sorted(flags.items()))}")
+    return [line] + [f"    issue {k}: {n}" for k, n in sorted(kinds.items())]
+
+
+def write_csv(path: Path, rows: list[dict[str, object]], columns: list[str]) -> None:
+    """Writes rows as CSV with the given columns."""
+    with path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=columns)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Harmonises every configured file; returns 1 if any row had an issue."""
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", type=Path, required=True, help="private TOML layout config")
+    ap.add_argument("--root", type=Path, required=True, help="folder the config's file paths start from")
+    ap.add_argument("--out", type=Path, default=Path("outputs/harmonised"))
+    args = ap.parse_args(argv)
+    config = load_config(args.config)
+    all_rows, all_issues, lines = [], [], []
+    for spec in config.files:
+        result = harmonise_file(args.root, spec, config)
+        all_rows += result.rows
+        all_issues += result.issues
+        lines += summary_lines(spec, result)
+    args.out.mkdir(parents=True, exist_ok=True)
+    write_csv(args.out / "ratings.csv", all_rows, OUTPUT_COLUMNS)
+    write_csv(args.out / "issues.csv", all_issues, ["source_file", "source_row", "column", "issue"])
+    print(f"# Harmonised {len(all_rows)} ratings from {len(config.files)} files; {len(all_issues)} issues")
+    print("\n".join(lines))
+    print(f"\nSaved to {args.out}/ratings.csv and {args.out}/issues.csv")
+    return 1 if all_issues else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

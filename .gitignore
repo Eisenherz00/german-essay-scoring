@@ -27,3 +27,6 @@ __pycache__/
 .pytest_cache/
 .ipynb_checkpoints/
 .DS_Store
+
+# --- private config, denylist, synthetic data built from it ---
+private/
