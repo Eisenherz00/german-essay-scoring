@@ -248,3 +248,18 @@ def test_off_scale_reference_scores_are_summarised_by_value(toy: dict[str, objec
 
     assert lines == ["    issue points_off_scale: 1 (reference rows 1; by task {'1': 1}); "
                      "values not on the scale: 6.25"]
+
+
+def test_reference_consistency_counts_disagreeing_and_missing_items() -> None:
+    """Counts items whose reference band differs across years, and items a year lacks."""
+    def ref(year: int, performance: int, band: int) -> dict[str, object]:
+        return {"set_id": "s", "year": year, "task": 1, "performance": performance, "criterion": "alpha",
+                "is_reference": 1, "attempt": 1, "band": band}
+    rows = [ref(2020, 1, 2), ref(2021, 1, 2), ref(2022, 1, 3),
+            ref(2020, 2, 0), ref(2021, 2, 0)]
+
+    lines = harmonise.reference_consistency(rows)
+
+    assert lines == ["- s: years 2020, 2021, 2022; items 2; items where the years disagree 1; "
+                     "items off the majority by year {2020: 0, 2021: 0, 2022: 1}; "
+                     "items missing by year {2020: 0, 2021: 0, 2022: 1}"]

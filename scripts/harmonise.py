@@ -427,6 +427,46 @@ def issue_lines(result: FileResult) -> list[str]:
     return lines
 
 
+def reference_consistency(rows: list[dict[str, object]]) -> list[str]:
+    """Compares the reference bands of each set across its years, by counts only.
+
+    A set is rated in several years; its reference rating of an item should be the same
+    in every year. An item disagrees if the years give it different bands; a year
+    deviates on an item if its band differs from the most common band of that item.
+
+    Args:
+        rows: Harmonised rows.
+
+    Returns:
+        One line per set with reference rows in more than one year.
+    """
+    bands: dict[str, dict[tuple[object, ...], dict[int, int]]] = defaultdict(lambda: defaultdict(dict))
+    for r in rows:
+        if r["is_reference"] and int(r["attempt"]) == 1:
+            item = (r["task"], r["performance"], r["criterion"])
+            bands[str(r["set_id"])][item][int(r["year"])] = int(r["band"])
+    lines = []
+    for set_id, items in sorted(bands.items()):
+        years = sorted({y for by_year in items.values() for y in by_year})
+        if len(years) < 2:
+            continue
+        deviating = Counter({y: 0 for y in years})
+        missing = Counter({y: 0 for y in years})
+        disagree = 0
+        for by_year in items.values():
+            mode = Counter(by_year.values()).most_common(1)[0][0]
+            disagree += len(set(by_year.values())) > 1
+            for y in years:
+                if y not in by_year:
+                    missing[y] += 1
+                elif by_year[y] != mode:
+                    deviating[y] += 1
+        lines.append(f"- {set_id}: years {', '.join(map(str, years))}; items {len(items)}; "
+                     f"items where the years disagree {disagree}; "
+                     f"items off the majority by year {dict(deviating)}; items missing by year {dict(missing)}")
+    return lines
+
+
 def write_csv(path: Path, rows: list[dict[str, object]], columns: list[str]) -> None:
     """Writes rows as CSV with the given columns."""
     with path.open("w", newline="", encoding="utf-8") as fh:
@@ -461,6 +501,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"# Harmonised {len(all_rows)} ratings from {len(config.files) - skipped} of "
           f"{len(config.files)} files; {skipped} files skipped; {len(all_issues)} row issues")
     print("\n".join(lines))
+    if consistency := reference_consistency(all_rows):
+        print("\n# Reference ratings across years of the same set")
+        print("\n".join(consistency))
     print(f"\nSaved to {args.out}/ratings.csv and {args.out}/issues.csv")
     return 1 if all_issues or skipped else 0
 

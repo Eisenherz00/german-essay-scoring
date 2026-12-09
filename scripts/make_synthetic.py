@@ -5,7 +5,8 @@ texts, scales, fill colours and quirks, so that harmonise.py and later analysis 
 can be developed without the real data. All values are random: never draw
 conclusions from them.
 
-Generative model per file: each item gets a reference band (uniform on 0..4); each
+Generative model: each item of a set gets one reference band (uniform on 0..4), shared
+by all files of that set; in each file, each
 rater r gets a severity s_r ~ Normal(0, SEVERITY_SD); a rating is
 round(reference + s_r + Normal(0, NOISE_SD)) clipped to 0..4. Raters with
 |s_r| > FLAG_CUT are coloured as too lenient or too strict. Each file also gets one
@@ -69,10 +70,18 @@ def rater_plan(n_raters: int, rng: random.Random) -> list[tuple[int, float, bool
     return [(0, 0.0, False), *raters, raters[0]]
 
 
-def build_rows(spec: FileSpec, config: Config, n_raters: int, rng: random.Random) -> list[tuple[list[object], str | None]]:
-    """Returns the data rows of one workbook, each with the fill colour of its first cell."""
+def build_rows(spec: FileSpec, config: Config, n_raters: int, rng: random.Random,
+               reference: dict[int, int]) -> list[tuple[list[object], str | None]]:
+    """Returns the data rows of one workbook, each with the fill colour of its first cell.
+
+    Args:
+        spec: The file to build.
+        config: The layout config.
+        n_raters: Raters besides the reference.
+        rng: The random generator.
+        reference: Reference band per criterion code, shared by the files of one set.
+    """
     items = items_of(spec, config)
-    reference = {code: rng.randrange(5) for code, _ in items}
     last_task = max(item.task for _, item in items)
     fields = list(spec.columns)
     rows = []
@@ -126,8 +135,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = ap.parse_args(argv)
     config = load_config(args.config)
     rng = random.Random(args.seed)
+    references: dict[str, dict[int, int]] = {}
     for spec in config.files:
-        write_workbook(args.out / spec.path, spec, build_rows(spec, config, args.raters, rng))
+        if spec.set_id not in references:
+            references[spec.set_id] = {code: rng.randrange(5) for code, _ in items_of(spec, config)}
+        rows = build_rows(spec, config, args.raters, rng, references[spec.set_id])
+        write_workbook(args.out / spec.path, spec, rows)
     print(f"Wrote {len(config.files)} synthetic workbooks under {args.out}/")
     return 0
 
