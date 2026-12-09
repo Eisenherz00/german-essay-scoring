@@ -15,15 +15,20 @@ tests/            unit tests
 
 ## Quick start
 
+Dependencies are pinned in `uv.lock` (Python 3.12, see `.python-version`).
+
 ```bash
-python -m unittest discover -s tests
+uv sync                 # create .venv with the pinned dependencies
+uv run pytest           # run the tests
 ```
 
 On the data server:
 
 ```bash
-python scripts/inventory.py <data_dir> --out outputs/inventory
+uv run python scripts/inventory.py <data_dir> --out outputs/inventory
 ```
+
+Without uv: `python3 -m venv .venv && .venv/bin/pip install openpyxl pytest`.
 
 `inventory.py` prints a summary that contains no cell contents. File names are printed as they are,
 so check them before you share the output. Run `python scripts/inventory.py --help` for the options.
