@@ -17,6 +17,7 @@ scripts/
   extract_documents.py  extracts the full text of reference documents, marking identical ones
   show_pdf.py     prints a PDF's text page by page, for a person to read on the server
   check_staged.py pre-commit hook: blocks commits that contain a term from a private denylist
+  build_data.py   runs every step above in one go (see Makefile)
 tests/            unit tests
 ```
 
@@ -46,15 +47,18 @@ code-book sheets and .docx files. Run `python scripts/inventory.py --help` for t
 
 The data layout (file names, sheets, columns, codes, scales) is confidential, so it lives in
 `private/config.toml`, which is gitignored; see `load_config` in `scripts/harmonise.py` for its keys.
-Synthetic data built from it also stays in `private/`.
+Synthetic data built from it also stays in `private/`. The config's top-level `data_root` key names
+the data folder on the server.
+
+One command builds every table (ratings, essays, task prompts, reference documents):
 
 ```bash
-uv run python scripts/make_synthetic.py --config private/config.toml --out private/synthetic
-uv run python scripts/harmonise.py --config private/config.toml --root private/synthetic --out private/out
+make synthetic   # on a laptop: synthetic data in private/synthetic, tables in private/out
+make data        # on the data server: tables from the real data in outputs/
 ```
 
-On the data server, run `harmonise.py` with `--root` set to the data folder and `--out outputs/harmonised`.
-Its printed summary holds counts only; `issues.csv` names file, row, column and issue type, never values.
+(`make` runs `scripts/build_data.py`; without `make`, run that script with the arguments in the `Makefile`.)
+Each step prints counts only. The tables hold texts and ratings, so on the server they stay in `outputs/`.
 
 Install the denylist hook once per clone (the denylist itself is `private/denylist.txt`):
 
