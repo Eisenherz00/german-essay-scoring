@@ -1,4 +1,4 @@
-"""Tests for scripts/inventory.py, above all that cell contents, ids and names never leak."""
+"""Tests for german_essay_scoring.inventory, above all that cell contents, ids and names never leak."""
 
 import contextlib
 import io
@@ -9,7 +9,8 @@ import openpyxl
 import pytest
 from openpyxl.styles import PatternFill
 
-from inventory import docx_text, fmt_count, main, mask_text, safe_header, value_shape
+from german_essay_scoring.inventory import docx_text, fmt_count, main, mask_text, pdf_facts, safe_header, value_shape
+from german_essay_scoring.make_synthetic import write_text_pdf
 
 A_RATER_ID = 4711
 A_CENTRE = "Centre_Muenchen_Nord"
@@ -75,9 +76,9 @@ def build_data(root: Path) -> None:
     """Writes a rating sheet with a reference rater and a small lookup sheet under root."""
     folder = root / A_PERSONAL_FOLDER
     folder.mkdir(parents=True)
-    (folder / "text_01.pdf").write_bytes(b"%PDF-1.4")
+    (folder / "text_01.pdf").write_bytes(b"%PDF-1.4")  # damaged: a header without a body
     wb = openpyxl.Workbook()
-    ws = wb.active
+    ws = wb.worksheets[0]
     ws.title = A_LONG_ID_IN_SHEET_NAME
     ws.append(["rater_id", "centre", "criterion", "score", AN_EMAIL_HEADER])
     rows = [[rater, A_CENTRE, criterion, 20 if rater == 0 else 10, AN_ESSAY]
@@ -137,7 +138,7 @@ def test_pseudonymised_report_hides_names(outputs: dict[str, str], secret: str) 
 @pytest.mark.parametrize(
     "expected",
     [
-        "D01: 2 / 1 / 1 / 1 / ?",  # per-folder counts with pseudonymised folder
+        "D01: 2 / 1 / 1 / 1 / ?",  # per-folder counts; the damaged PDF's text layer is unknown
         "[ratings <num>] 12 rows x 5 cols; fills: none:10; FFFFFF00:<5",
         "values: 101:6; 102:6",  # code column with counts
         "values: 10, 20",  # score column: distinct values only
@@ -183,3 +184,23 @@ def test_docx_text_reads_paragraphs_and_tables(tmp_path: Path) -> None:
     lines = docx_text(path)
 
     assert lines == ["Hinweis", "a | b"]
+
+
+def test_pdf_facts_counts_pages_and_first_page_text(tmp_path: Path) -> None:
+    """Returns the page count and the characters of page 1's text layer."""
+    pdf = tmp_path / "a.pdf"
+    write_text_pdf(pdf, ["abc def"])
+
+    facts = pdf_facts(pdf)
+
+    assert facts == (1, len("abc def"))
+
+
+def test_pdf_facts_of_a_damaged_pdf_are_unknown(tmp_path: Path) -> None:
+    """Returns (None, None) for a file pypdf cannot read."""
+    pdf = tmp_path / "broken.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+
+    facts = pdf_facts(pdf)
+
+    assert facts == (None, None)

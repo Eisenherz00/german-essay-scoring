@@ -21,7 +21,7 @@ Options that print real content, for files without personal data only:
 --docx-text (text of .docx files). Read the report before you share it.
 
 Usage:
-    python scripts/inventory.py <data_dir> --out outputs/inventory \\
+    python -m german_essay_scoring.inventory <data_dir> --out outputs/inventory \\
         [--code-columns A,B] [--score-columns C] [--reference-value 0] \\
         [--file-pattern REGEX] [--dump-max-rows 100] [--docx-text] [--real-names]
 
@@ -32,9 +32,7 @@ import argparse
 import csv
 import datetime as dt
 import re
-import shutil
 import statistics
-import subprocess
 import sys
 import zipfile
 from collections import Counter
@@ -43,6 +41,9 @@ from dataclasses import asdict, dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from xml.etree import ElementTree
+
+from german_essay_scoring.pdf import open_pdf
+from german_essay_scoring.tables import fill_of
 
 MAX_HEADER_LEN = 40
 MIN_COUNT = 5
@@ -217,7 +218,7 @@ def describe_id(values: list[object], fills: list[str], reference: str | None) -
     text = (f"distinct={len(sizes)}; rows per value min/median/max="
             f"{sizes[0]}/{statistics.median(sizes):g}/{sizes[-1]}")
     if reference is not None:
-        ref_fills = Counter(f for v, f in zip(values, fills) if v is not None and same_value(v, reference))
+        ref_fills = Counter(f for v, f in zip(values, fills, strict=True) if v is not None and same_value(v, reference))
         text += f"; rows =={reference}: {fmt_count(sum(ref_fills.values()))}"
         if ref_fills:
             text += " (fills: " + "; ".join(f"{k}:{fmt_count(n)}" for k, n in ref_fills.most_common()) + ")"
@@ -257,7 +258,7 @@ def describe_sheet(sheet: Sheet, options: Options) -> list[str]:
     fills = "; ".join(f"{k}:{fmt_count(n)}" for k, n in Counter(sheet.fills).most_common())
     lines = [f"  [{sheet.title}] {len(sheet.rows)} rows x {len(sheet.header)} cols; fills: {fills}"]
     roles = [column_role(h, options) for h in sheet.header]
-    for i, (name, role) in enumerate(zip(sheet.header, roles)):
+    for i, (name, role) in enumerate(zip(sheet.header, roles, strict=True)):
         values = [row[i] for row in sheet.rows]
         detail = (describe_id(values, sheet.fills, options.reference_value) if role is Role.ID
                   else DESCRIBERS[role](values))
@@ -273,15 +274,6 @@ def describe_sheet(sheet: Sheet, options: Options) -> list[str]:
 
 # --- reading files ------------------------------------------------------------
 
-def fill_key(cell: object) -> str:
-    """Returns a cell's solid fill colour as ARGB text, or "none"."""
-    fill = getattr(cell, "fill", None)
-    color = getattr(getattr(fill, "fgColor", None), "rgb", None)
-    if not getattr(fill, "fill_type", None) or not isinstance(color, str):
-        return "none"
-    return color
-
-
 def read_sheets(path: Path) -> list[Sheet]:
     """Reads every sheet of a workbook, read-only, skipping empty rows."""
     import openpyxl  # lazy: the file listing works without it
@@ -293,35 +285,28 @@ def read_sheets(path: Path) -> list[Sheet]:
             rows_iter = ws.iter_rows()
             header_cells = next(rows_iter, None) or ()
             header = [safe_header(c.value, i) for i, c in enumerate(header_cells)]
-            rows, fills = [], []
+            rows: list[list[object]] = []
+            fills: list[str] = []
             for row in rows_iter:
                 if all(c.value is None for c in row):
                     continue
-                values = [c.value for c in row[: len(header)]]
+                values: list[object] = [c.value for c in row[: len(header)]]
                 rows.append(values + [None] * (len(header) - len(values)))
-                fills.append(fill_key(row[0]) if row else "none")
+                fills.append(fill_of(row[0]) if row else "none")
             sheets.append(Sheet(title=mask_text(ws.title), header=header, rows=rows, fills=fills))
     finally:
         wb.close()
     return sheets
 
 
-def run_tool(args: list[str]) -> str | None:
-    """Runs a command-line tool if installed and returns its stdout, else None."""
-    if not shutil.which(args[0]):
-        return None
-    try:
-        return subprocess.run(args, capture_output=True, text=True, timeout=30, check=False).stdout
-    except (subprocess.SubprocessError, OSError):
-        return None
-
-
 def pdf_facts(path: Path) -> tuple[int | None, int | None]:
-    """Returns a PDF's page count and the character count of page 1's text layer."""
-    info = run_tool(["pdfinfo", str(path)])
-    match = re.search(r"^Pages:\s+(\d+)", info or "", re.MULTILINE)
-    text = run_tool(["pdftotext", "-l", "1", str(path), "-"])
-    return (int(match.group(1)) if match else None, None if text is None else len(text.strip()))
+    """Returns a PDF's page count and the character count of page 1's text layer; (None, None) if unreadable."""
+    try:
+        pages = open_pdf(path).pages
+        first = (pages[0].extract_text() or "") if len(pages) else ""
+    except Exception:  # noqa: BLE001  # a damaged PDF is reported as unknown and the scan goes on
+        return None, None
+    return len(pages), len(first.strip())
 
 
 def docx_text(path: Path) -> list[str]:
@@ -416,7 +401,7 @@ def docx_section(root: Path, files: list[FileInfo]) -> list[str]:
     """Returns the text of every .docx file."""
     lines = ["## docx text"]
     for f in (f for f in files if f.ext == ".docx"):
-        lines += [f"### {f.display}"] + docx_text(root / f.path)
+        lines += [f"### {f.display}", *docx_text(root / f.path)]
     return lines
 
 

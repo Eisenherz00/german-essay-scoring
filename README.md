@@ -8,45 +8,52 @@ project's data server. Never commit data, model outputs that contain text, or no
 ## Contents
 
 ```
-scripts/
-  inventory.py    privacy-safe inventory and format probe of a data folder (no cell contents)
-  harmonise.py    turns rating workbooks of several layouts into one long table (layout from a private config)
-  make_synthetic.py  writes random workbooks (and essay PDFs) in the configured layout, for development
-  extract_essays.py   extracts essay texts from one-essay-per-file PDFs into one table
-  extract_tasks.py    splits task-sheet PDFs into one row per task prompt
+german_essay_scoring/
+  inventory.py          privacy-safe inventory and format probe of a data folder (no cell contents)
+  config.py             reads the private layout config (one parser for every step)
+  harmonise.py          turns rating workbooks of several layouts into one long table
+  make_synthetic.py     writes random workbooks and PDFs in the configured layout, for development
+  extract_essays.py     extracts essay texts from one-essay-per-file PDFs into one table
+  extract_tasks.py      splits task-sheet PDFs into one row per task prompt
   extract_documents.py  extracts the full text of reference documents, marking identical ones
-  show_pdf.py     prints a PDF's text page by page, for a person to read on the server
-  check_staged.py pre-commit hook: blocks commits that contain a term from a private denylist
-  build_data.py   runs every step above in one go (see Makefile)
-tests/            unit tests
+  build_data.py         runs the build steps above in one go (see Makefile)
+  check_data.py         checks the built tables for extraction and linking mistakes
+  show_pdf.py           prints a PDF's text page by page, for a person to read on the server
+  check_staged.py       pre-commit hook: blocks data files and terms from a private denylist
+  pdf.py, tables.py     shared PDF reading and CSV helpers
+tests/                  unit tests
 ```
+
+Run every module from the repository root as `uv run python -m german_essay_scoring.<module>`;
+`--help` lists its options.
 
 ## Quick start
 
 Dependencies are pinned in `uv.lock` (Python 3.12, see `.python-version`).
 
 ```bash
-uv sync                 # create .venv with the pinned dependencies
-uv run pytest           # run the tests
+uv sync                 # create .venv with the pinned dependencies and dev tools
+make check              # ruff, mypy and the tests; run before every commit
 ```
 
 On the data server:
 
 ```bash
-uv run python scripts/inventory.py <data_dir> --out outputs/inventory
+uv run python -m german_essay_scoring.inventory <data_dir> --out outputs/inventory
 ```
 
-Without uv: `python3 -m venv .venv && .venv/bin/pip install openpyxl pytest`.
+Without uv: `python3 -m venv .venv && .venv/bin/pip install openpyxl pypdf pytest`, then run the
+modules with `.venv/bin/python -m`.
 
 `inventory.py` prints a summary that contains no cell contents. File and folder names are pseudonymised
 (`D01/F001.pdf`); the real names are only in `files.csv`, which stays on the server. Check the column
 names before you share the summary; `--dump-max-rows` and `--docx-text` print real content of small
-code-book sheets and .docx files. Run `python scripts/inventory.py --help` for the options.
+code-book sheets and .docx files.
 
 ## Private layout config
 
 The data layout (file names, sheets, columns, codes, scales) is confidential, so it lives in
-`private/config.toml`, which is gitignored; see `load_config` in `scripts/harmonise.py` for its keys.
+`private/config.toml`, which is gitignored; see `german_essay_scoring/config.py` for its keys.
 Synthetic data built from it also stays in `private/`. The config's top-level `data_root` key names
 the data folder on the server.
 
@@ -57,14 +64,18 @@ make synthetic   # on a laptop: synthetic data in private/synthetic, tables in p
 make data        # on the data server: tables from the real data in outputs/
 ```
 
-(`make` runs `scripts/build_data.py`; without `make`, run that script with the arguments in the `Makefile`.)
-Each step prints counts only. The tables hold texts and ratings, so on the server they stay in `outputs/`.
+(Without `make`, run the commands in the `Makefile`.) Each step prints counts only. The tables hold
+texts and ratings, so on the server they stay in `outputs/`.
 
-Install the denylist hook once per clone (the denylist itself is `private/denylist.txt`):
+Check the built tables for extraction and linking mistakes (counts and item ids only):
 
 ```bash
-printf '#!/bin/sh\nexec .venv/bin/python scripts/check_staged.py\n' > .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
+make check-synthetic   # on a laptop, after make synthetic
+make check-data        # on the data server, after make data
 ```
+
+Install the pre-commit hook once per clone with `make hook`. It blocks staged data files (.csv, .xlsx,
+.pdf, ...) and any term from the denylist `private/denylist.txt`, whatever its case or umlaut spelling.
 
 ## Licence
 

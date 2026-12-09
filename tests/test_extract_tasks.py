@@ -1,19 +1,19 @@
-"""Tests for scripts/extract_tasks.py on synthetic task sheets of a neutral toy layout."""
+"""Tests for german_essay_scoring.extract_tasks on synthetic task sheets of a neutral toy layout."""
 
 import contextlib
-import csv
 import io
 import re
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-
-import extract_tasks
-import harmonise
-import make_synthetic
-from extract_tasks import TaskLayout, split_sheet
 from pdf_helpers import write_pdf
-from show_pdf import layout_page_texts
+
+from german_essay_scoring import extract_tasks, harmonise, make_synthetic
+from german_essay_scoring.config import ConfigError, TaskLayout, load_config
+from german_essay_scoring.extract_tasks import split_sheet
+from german_essay_scoring.pdf import layout_page_texts
+from german_essay_scoring.tables import Row, read_rows
 
 TOY_CONFIG = """
 reference_id = "0"
@@ -68,8 +68,17 @@ minutes = [20, 25]
 """
 
 
+@dataclass(frozen=True, kw_only=True)
+class Toy:
+    """Holds the task rows, exit code and print-out of one run on synthetic data."""
+
+    rows: list[Row]
+    code: int
+    printed: str
+
+
 @pytest.fixture(scope="module")
-def toy(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
+def toy(tmp_path_factory: pytest.TempPathFactory) -> Toy:
     """Writes synthetic workbooks and task sheets, harmonises them and extracts the tasks."""
     base = tmp_path_factory.mktemp("toy")
     config = base / "config.toml"
@@ -80,34 +89,44 @@ def toy(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
         harmonise.main(["--config", str(config), "--root", str(data), "--out", str(out)])
     printed = io.StringIO()
     with contextlib.redirect_stdout(printed):
-        extract_tasks.main(["--config", str(config), "--root", str(data),
-                            "--ratings", str(out / "ratings.csv"), "--out", str(out)])
-    with (out / "tasks.csv").open(encoding="utf-8") as fh:
-        rows = list(csv.DictReader(fh))
-    return {"rows": rows, "printed": printed.getvalue()}
+        code = extract_tasks.main(["--config", str(config), "--root", str(data),
+                                   "--ratings", str(out / "ratings.csv"), "--out", str(out)])
+    return Toy(rows=read_rows(out / "tasks.csv"), code=code, printed=printed.getvalue())
 
 
-def test_each_task_gets_its_minutes_and_text(toy: dict[str, object]) -> None:
+def test_each_task_gets_its_minutes_and_text(toy: Toy) -> None:
     """Writes one row per task with the minutes from its start line and the words below it."""
-    rows = [(r["level"], r["set_id"], r["task"], r["minutes"], r["words"])
-            for r in toy["rows"]]  # type: ignore[union-attr]
+    rows = [(r["level"], r["set_id"], r["task"], r["minutes"], r["words"]) for r in toy.rows]
 
     assert rows == [("L1", "L1_set_a", "1", "20", str(make_synthetic.TASK_WORDS)),
                     ("L1", "L1_set_a", "2", "25", str(make_synthetic.TASK_WORDS))]
 
 
-def test_summary_counts_header_lines_and_reports_missing_files(toy: dict[str, object]) -> None:
-    """Counts the three dropped header lines and reports the configured file that is absent."""
-    printed = str(toy["printed"])
+def test_summary_counts_header_lines(toy: Toy) -> None:
+    """Counts the three dropped header lines of the sheet."""
+    printed = toy.printed
 
     assert ("- L1_set_a: tasks [1, 2]; words by task {1: 40, 2: 40}; minutes by task {1: 20, 2: 25}; "
             "header lines dropped 3; lines before the first task 0; repeated task starts 0; "
-            "rated tasks without text []" in printed
-            and "- L1_set_b: file not found" in printed)
+            "rated tasks without text []" in printed)
+
+
+def test_summary_reports_missing_files(toy: Toy) -> None:
+    """Reports the configured sheet that is absent."""
+    printed = toy.printed
+
+    assert "- L1_set_b: file not found" in printed
+
+
+def test_missing_sheet_makes_the_run_return_one(toy: Toy) -> None:
+    """Returns 1 because one configured sheet is absent."""
+    code = toy.code
+
+    assert code == 1
 
 
 LAYOUT = TaskLayout(subdir="", task_start=re.compile(r"^Task (?P<task>\d+)(?: Time: (?P<minutes>\d+))?"),
-                    header_pattern=re.compile(r"^Page \d+$"), level_pattern=re.compile("x"), files=())
+                    header_pattern=re.compile(r"^Page \d+$"), sheets=(), synthetic={})
 
 
 @pytest.mark.parametrize(
@@ -167,6 +186,23 @@ second
     with contextlib.redirect_stdout(io.StringIO()):
         extract_tasks.main(["--config", str(config), "--root", str(tmp_path), "--out", str(tmp_path)])
 
-    with (tmp_path / "tasks.csv").open(encoding="utf-8") as fh:
-        rows = [(r["task"], r["text"]) for r in csv.DictReader(fh)]
+    rows = [(r["task"], r["text"]) for r in read_rows(tmp_path / "tasks.csv")]
     assert rows == [("1", "first"), ("2", "second")]
+
+
+def test_set_id_without_a_level_stops_the_config(tmp_path: Path) -> None:
+    """Raises a ConfigError when level_pattern finds no level in a sheet's set id."""
+    config = tmp_path / "config.toml"
+    config.write_text("""
+[tasks]
+subdir = "docs"
+task_start = '^Task (?P<task>\\d+)'
+header_pattern = '^Page'
+level_pattern = '^(?P<level>L1)_'
+[[tasks.files]]
+set_id = "other_a"
+path = "sheet.pdf"
+""", encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="other_a"):
+        load_config(config)

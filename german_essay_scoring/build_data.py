@@ -1,70 +1,57 @@
 """Builds every data table in one run: ratings, essays, task prompts and reference documents.
 
-Runs, in order, harmonise.py, extract_essays.py, extract_tasks.py and
-extract_documents.py, writing to <out>/harmonised, <out>/essays, <out>/tasks and
-<out>/documents. A step whose config table ([essays], [tasks], [documents]) is absent
-is skipped. Every step prints counts only, so the whole output is safe to share.
+Runs, in order, harmonise, extract_essays, extract_tasks and extract_documents,
+writing to <out>/harmonised, <out>/essays, <out>/tasks and <out>/documents. A step whose
+config part is absent is skipped. Every step prints counts only, so the whole output is
+safe to share.
 
-The data folder is --root, else the config's top-level data_root key. With
---synthetic DIR, it first writes synthetic data to DIR and builds from that instead,
-for development without the real data.
+The data folder is --root, else the config's data_root. With --synthetic DIR, it first
+writes synthetic data to DIR and builds from that instead, for development without the
+real data.
 
 Usage:
-    python scripts/build_data.py --config private/config.toml --out outputs
-    python scripts/build_data.py --config private/config.toml --synthetic private/synthetic --out private/out
+    python -m german_essay_scoring.build_data --config private/config.toml --out outputs
+    python -m german_essay_scoring.build_data --config private/config.toml --synthetic private/synthetic \\
+        --out private/out
 """
 
 import argparse
 import sys
-import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-import extract_documents
-import extract_essays
-import extract_tasks
-import harmonise
-import make_synthetic
+from german_essay_scoring import extract_documents, extract_essays, extract_tasks, harmonise, make_synthetic
+from german_essay_scoring.config import Config, load_config
 
 
 @dataclass(frozen=True, kw_only=True)
 class Step:
-    """One build step: its name, the config table it needs, and how to run it."""
+    """One build step: its name, the config part it needs, and how to run it."""
 
     name: str
-    table: str | None
+    part: str  # how the config names the part, for the skip message
+    configured: Callable[[Config], bool]
     run: Callable[[list[str]], int]
     args: Callable[[Path, Path, Path], list[str]]  # (config, root, out) -> argv
 
 
 STEPS = (
-    Step(name="harmonised", table=None, run=harmonise.main,
+    Step(name="harmonised", part="[[files]] tables", configured=lambda c: c.ratings is not None,
+         run=harmonise.main,
          args=lambda c, r, o: ["--config", str(c), "--root", str(r), "--out", str(o / "harmonised")]),
-    Step(name="essays", table="essays", run=extract_essays.main,
+    Step(name="essays", part="[essays] table", configured=lambda c: c.essays is not None,
+         run=extract_essays.main,
          args=lambda c, r, o: ["--config", str(c), "--root", str(r), "--out", str(o / "essays"),
                                "--ratings", str(o / "harmonised" / "ratings.csv")]),
-    Step(name="tasks", table="tasks", run=extract_tasks.main,
+    Step(name="tasks", part="[tasks] table", configured=lambda c: c.tasks is not None,
+         run=extract_tasks.main,
          args=lambda c, r, o: ["--config", str(c), "--root", str(r), "--out", str(o / "tasks"),
                                "--ratings", str(o / "harmonised" / "ratings.csv")]),
-    Step(name="documents", table="documents", run=extract_documents.main,
+    Step(name="documents", part="[documents] table", configured=lambda c: c.documents is not None,
+         run=extract_documents.main,
          args=lambda c, r, o: ["--config", str(c), "--root", str(r), "--out", str(o / "documents")]),
 )
-
-
-def data_root(args: argparse.Namespace, raw: dict) -> Path:
-    """Returns the folder to build from: --synthetic, else --root, else data_root in the config.
-
-    Raises:
-        SystemExit: If none of them is given.
-    """
-    if args.synthetic:
-        return args.synthetic
-    if args.root:
-        return args.root
-    if "data_root" in raw:
-        return Path(raw["data_root"])
-    raise SystemExit("build_data: give --root, --synthetic, or data_root in the config")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -75,16 +62,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     ap.add_argument("--synthetic", type=Path, help="write synthetic data here and build from it")
     ap.add_argument("--out", type=Path, default=Path("outputs"))
     args = ap.parse_args(argv)
-    raw = tomllib.loads(args.config.read_text(encoding="utf-8"))
-    root = data_root(args, raw)
+    config = load_config(args.config)
+    root = args.synthetic or args.root or config.data_root
+    if root is None:
+        raise SystemExit("build_data: give --root, --synthetic, or data_root in the config")
     if args.synthetic:
         print("## synthetic data")
         make_synthetic.main(["--config", str(args.config), "--out", str(args.synthetic)])
     failed = []
     for step in STEPS:
         print(f"\n## {step.name}")
-        if step.table and step.table not in raw:
-            print(f"skipped: no [{step.table}] table in the config")
+        if not step.configured(config):
+            print(f"skipped: no {step.part} in the config")
             continue
         if step.run(step.args(args.config, root, args.out)) != 0:
             failed.append(step.name)

@@ -1,4 +1,4 @@
-"""Checks the built tables for extraction and linking mistakes (run on the server, after build_data.py).
+"""Checks the built tables for extraction and linking mistakes (run on the server, after build_data).
 
 - Text: each essay reads the same in stored order and in page order, and holds no
   broken characters, overlong words or duplicates of another essay.
@@ -12,39 +12,36 @@
 
 The output holds counts, correlations and item ids only, so it is safe to share.
 
+A section whose table is missing (its build step was skipped) is skipped too.
+
 Usage:
-    python scripts/check_data.py --config private/config.toml --tables outputs
+    python -m german_essay_scoring.check_data --config private/config.toml --tables outputs
 """
 
 import argparse
-import csv
 import difflib
 import itertools
 import math
 import re
 import statistics
 import sys
-import tomllib
 from collections import Counter, defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 
-from extract_essays import EssayLayout, essay_text, load_layout
-from show_pdf import layout_page_texts
+from german_essay_scoring.config import EssayLayout, load_config
+from german_essay_scoring.extract_essays import essay_text
+from german_essay_scoring.pdf import layout_page_texts
+from german_essay_scoring.tables import Row, read_rows
 
-BROKEN = re.compile("�|\\(cid:|[\x00-\x08-]")
+# The replacement character, pypdf's marker for unmapped glyphs, control characters and the private use area.
+BROKEN = re.compile(r"\ufffd|\(cid:|[\x00-\x08\ue000-\uf8ff]")
 MAX_WORD_LENGTH = 30
 STEM_LENGTH = 6
+MAX_PERMUTED_ESSAYS = 7  # up to 5040 orders; above it only swaps of two essays are tried
 TELLING_WORD = re.compile(r"[a-zäöüß]{4,}")
 
-type Row = dict[str, str]
-type ItemKey = tuple[str, str, str]  # task, performance, criterion
-
-
-def read_rows(path: Path) -> list[Row]:
-    """Returns the rows of a CSV table."""
-    with path.open(encoding="utf-8", newline="") as fh:
-        return list(csv.DictReader(fh))
+type CriterionKey = tuple[str, str, str]  # task, performance, criterion
 
 
 def essay_id(row: Row) -> str:
@@ -58,6 +55,11 @@ def listed(ids: list[str]) -> str:
 
 
 # --- text -----------------------------------------------------------------------
+
+def has_broken_characters(text: str) -> bool:
+    """Tells whether a text holds characters that show a failed extraction (see `BROKEN`)."""
+    return BROKEN.search(text) is not None
+
 
 def same_letters_in_order(left: str, right: str) -> bool:
     """Tells whether two readings match once all whitespace is removed."""
@@ -86,7 +88,7 @@ def text_lines(essays: list[Row], root: Path, layout: EssayLayout) -> list[str]:
     base = root / layout.subdir
     readings = [(e, page_order_text(base / e["source_file"], layout)) for e in essays]
     reordered = [(e, other) for e, other in readings if not same_letters_in_order(e["text"], other)]
-    broken = [essay_id(e) for e in essays if BROKEN.search(e["text"])]
+    broken = [essay_id(e) for e in essays if has_broken_characters(e["text"])]
     long_words = [essay_id(e) for e in essays if any(len(w) > MAX_WORD_LENGTH for w in e["text"].split())]
     copies = Counter(" ".join(e["text"].split()) for e in essays)
     duplicates = [essay_id(e) for e in essays if copies[" ".join(e["text"].split())] > 1]
@@ -150,7 +152,7 @@ def task_lines(essays: list[Row], tasks: list[Row]) -> list[str]:
 
 # --- ratings --------------------------------------------------------------------
 
-def correlation(left: dict[ItemKey, float], right: dict[ItemKey, float]) -> str:
+def correlation(left: dict[CriterionKey, float], right: dict[CriterionKey, float]) -> str:
     """Returns the Pearson correlation over the shared items as text, or "n/a"."""
     shared = sorted(left.keys() & right.keys())
     try:
@@ -160,9 +162,9 @@ def correlation(left: dict[ItemKey, float], right: dict[ItemKey, float]) -> str:
     return f"{value:.2f}"
 
 
-def mean_bands(ratings: list[Row]) -> dict[ItemKey, float]:
+def mean_bands(ratings: list[Row]) -> dict[CriterionKey, float]:
     """Returns the mean band of each item."""
-    bands: dict[ItemKey, list[int]] = defaultdict(list)
+    bands: dict[CriterionKey, list[int]] = defaultdict(list)
     for r in ratings:
         bands[r["task"], r["performance"], r["criterion"]].append(int(r["band"]))
     return {item: statistics.fmean(values) for item, values in bands.items()}
@@ -186,10 +188,26 @@ def rating_lines(ratings: list[Row]) -> list[str]:
     return lines
 
 
+def candidate_orders(numbers: list[str]) -> list[tuple[str, ...]]:
+    """Returns the orders of the essay numbers to try, the given order first.
+
+    Up to MAX_PERMUTED_ESSAYS essays every order; above it the given order and every swap of two essays.
+    """
+    if len(numbers) <= MAX_PERMUTED_ESSAYS:
+        return list(itertools.permutations(numbers))
+    swaps = []
+    for i, j in itertools.combinations(range(len(numbers)), 2):
+        order = list(numbers)
+        order[i], order[j] = order[j], order[i]
+        swaps.append(tuple(order))
+    return [tuple(numbers), *swaps]
+
+
 def order_lines(ratings: list[Row]) -> list[str]:
     """Returns, per set, year and task, whether renumbering the reference's essays would fit the raters better.
 
     A much better fit under another order hints that the reference's essay numbers are mixed up.
+    See `candidate_orders` for the orders tried.
     """
     tasks: dict[tuple[str, str, str], dict[str, list[Row]]] = defaultdict(lambda: {"0": [], "1": []})
     for r in ratings:
@@ -201,9 +219,9 @@ def order_lines(ratings: list[Row]) -> list[str]:
         if not shared:
             continue
         gaps = [means[k] - reference[k] for k in sorted(shared)]
-        numbers = sorted({k[1] for k in reference})
+        numbers = sorted({k[1] for k in reference}, key=int)
         fits = {order: order_gap(means, reference, dict(zip(numbers, order, strict=True)))
-                for order in itertools.permutations(numbers)}
+                for order in candidate_orders(numbers)}
         best = min(fits, key=fits.__getitem__)
         lines.append(f"- {set_id} {year} task {task}: raters minus reference {statistics.fmean(gaps):+.2f} bands; "
                      f"mean distance as given {fits[tuple(numbers)]:.2f}, best {fits[best]:.2f} "
@@ -212,7 +230,8 @@ def order_lines(ratings: list[Row]) -> list[str]:
     return lines
 
 
-def order_gap(means: dict[ItemKey, float], reference: dict[ItemKey, float], renumber: dict[str, str]) -> float:
+def order_gap(means: dict[CriterionKey, float], reference: dict[CriterionKey, float],
+              renumber: dict[str, str]) -> float:
     """Returns the mean band distance of raters and reference with the reference's essays renumbered."""
     moved = {(t, renumber[p], c): band for (t, p, c), band in reference.items()}
     shared = sorted(means.keys() & moved.keys())
@@ -238,23 +257,44 @@ def pairing_line(essays: list[Row], ratings: list[Row]) -> str:
     return f"- the longer essay has more points in {agree} of {len(pairs)} pairs (a wrong pairing gives about half)"
 
 
+def read_table(path: Path) -> list[Row] | None:
+    """Returns the rows of a built table, or None if the table was not built."""
+    return read_rows(path) if path.is_file() else None
+
+
+def check_sections(essays: list[Row] | None, tasks: list[Row] | None, ratings: list[Row] | None, root: Path,
+                   layout: EssayLayout | None) -> dict[str, list[str]]:
+    """Returns each check's summary lines by title; a check whose tables are missing says so."""
+    def skipped(*names: str) -> list[str]:
+        return [f"- skipped: no {' or '.join(names)} table"]
+
+    return {
+        "essay text": (text_lines(essays, root, layout) if essays is not None and layout is not None
+                       else skipped("essays")),
+        "essays vs task prompts": (task_lines(essays, tasks) if essays is not None and tasks is not None
+                                   else skipped("essays", "tasks")),
+        "ratings": rating_lines(ratings) if ratings is not None else skipped("ratings"),
+        "reference essay order": order_lines(ratings) if ratings is not None else skipped("ratings"),
+        "essays vs ratings": ([pairing_line(essays, ratings)] if essays is not None and ratings is not None
+                              else skipped("essays", "ratings")),
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Runs every check and prints its summary."""
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--config", type=Path, required=True, help="private TOML config")
-    ap.add_argument("--tables", type=Path, default=Path("outputs"), help="folder build_data.py wrote to")
+    ap.add_argument("--tables", type=Path, default=Path("outputs"), help="folder build_data wrote to")
     ap.add_argument("--root", type=Path, help="data folder (default: data_root in the config)")
     args = ap.parse_args(argv)
-    root = args.root or Path(tomllib.loads(args.config.read_text(encoding="utf-8"))["data_root"])
-    essays = read_rows(args.tables / "essays" / "essays.csv")
-    tasks = read_rows(args.tables / "tasks" / "tasks.csv")
-    ratings = read_rows(args.tables / "harmonised" / "ratings.csv")
-    sections = {"essay text": text_lines(essays, root, load_layout(args.config)),
-                "essays vs task prompts": task_lines(essays, tasks),
-                "ratings": rating_lines(ratings),
-                "reference essay order": order_lines(ratings),
-                "essays vs ratings": [pairing_line(essays, ratings)]}
-    for title, lines in sections.items():
+    config = load_config(args.config)
+    root = args.root or config.data_root
+    if root is None:
+        ap.error("give --root, or data_root in the config")
+    essays = read_table(args.tables / "essays" / "essays.csv")
+    tasks = read_table(args.tables / "tasks" / "tasks.csv")
+    ratings = read_table(args.tables / "harmonised" / "ratings.csv")
+    for title, lines in check_sections(essays, tasks, ratings, root, config.essays).items():
         print(f"## {title}", *lines, "", sep="\n")
     return 0
 

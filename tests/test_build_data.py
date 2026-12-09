@@ -1,12 +1,13 @@
-"""Tests for scripts/build_data.py on a neutral toy layout."""
+"""Tests for german_essay_scoring.build_data on a neutral toy layout."""
 
 import contextlib
 import io
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
 
-import build_data
+from german_essay_scoring import build_data
 
 TOY_CONFIG = """
 reference_id = "0"
@@ -60,9 +61,18 @@ path = "criteria.pdf"
 """
 
 
+@dataclass(frozen=True, kw_only=True)
+class Built:
+    """Holds the exit code, output folder and print-out of one build."""
+
+    code: int
+    out: Path
+    printed: str
+
+
 @pytest.fixture(scope="module")
-def built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
-    """Builds everything from synthetic data and returns the exit code, output folder and print-out."""
+def built(tmp_path_factory: pytest.TempPathFactory) -> Built:
+    """Builds everything from synthetic data."""
     base = tmp_path_factory.mktemp("toy")
     config = base / "config.toml"
     config.write_text(TOY_CONFIG, encoding="utf-8")
@@ -70,26 +80,32 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
     with contextlib.redirect_stdout(printed):
         code = build_data.main(["--config", str(config), "--synthetic", str(base / "synthetic"),
                                 "--out", str(base / "out")])
-    return {"code": code, "out": base / "out", "printed": printed.getvalue()}
+    return Built(code=code, out=base / "out", printed=printed.getvalue())
 
 
 @pytest.mark.parametrize(
     "table",
     ["harmonised/ratings.csv", "harmonised/issues.csv", "essays/essays.csv", "documents/documents.csv"],
 )
-def test_every_configured_table_is_built(built: dict[str, object], table: str) -> None:
+def test_every_configured_table_is_built(built: Built, table: str) -> None:
     """Writes each table of a configured step into its own folder."""
-    path = built["out"] / table  # type: ignore[operator]
+    path = built.out / table
 
     assert path.is_file()
 
 
-def test_unconfigured_step_is_skipped_and_run_succeeds(built: dict[str, object]) -> None:
-    """Skips the task step, whose table is absent from the config, and still returns 0."""
-    printed = str(built["printed"])
+def test_unconfigured_step_is_skipped(built: Built) -> None:
+    """Skips the task step, whose table is absent from the config, and writes no task folder."""
+    printed = built.printed
 
-    assert (built["code"], "skipped: no [tasks] table in the config" in printed,
-            (built["out"] / "tasks").exists()) == (0, True, False)  # type: ignore[operator]
+    assert ("skipped: no [tasks] table in the config" in printed, (built.out / "tasks").exists()) == (True, False)
+
+
+def test_build_without_problems_returns_zero(built: Built) -> None:
+    """Returns 0 when every configured step ran without a problem."""
+    code = built.code
+
+    assert code == 0
 
 
 def test_without_any_data_folder_it_stops(tmp_path: Path) -> None:

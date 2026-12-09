@@ -1,4 +1,4 @@
-"""Tests for scripts/show_pdf.py."""
+"""Tests for german_essay_scoring.show_pdf."""
 
 import contextlib
 import io
@@ -6,7 +6,7 @@ from pathlib import Path
 
 from pypdf import PdfWriter
 
-import show_pdf
+from german_essay_scoring import show_pdf
 
 
 def test_blank_pages_print_markers_with_zero_chars(tmp_path: Path) -> None:

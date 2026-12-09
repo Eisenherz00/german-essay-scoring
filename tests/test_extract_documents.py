@@ -1,16 +1,16 @@
-"""Tests for scripts/extract_documents.py on synthetic documents of a neutral toy layout."""
+"""Tests for german_essay_scoring.extract_documents on synthetic documents of a neutral toy layout."""
 
 import contextlib
-import csv
 import io
-
+from dataclasses import dataclass
 from pathlib import Path
 
 import pytest
-
-import extract_documents
-import make_synthetic
 from pdf_helpers import write_pdf
+
+from german_essay_scoring import extract_documents, make_synthetic
+from german_essay_scoring.extract_documents import Document
+from german_essay_scoring.tables import Row, read_rows
 
 TOY_CONFIG = """
 reference_id = "0"
@@ -99,39 +99,61 @@ path = "criteria.pdf"
 """
 
 
+@dataclass(frozen=True, kw_only=True)
+class Toy:
+    """Holds the document rows, exit code and print-out of one run on synthetic data."""
+
+    rows: list[Row]
+    code: int
+    printed: str
+
+
 @pytest.fixture(scope="module")
-def toy(tmp_path_factory: pytest.TempPathFactory) -> dict[str, object]:
-    """Writes synthetic documents, extracts them and returns the rows and the printed summary."""
+def toy(tmp_path_factory: pytest.TempPathFactory) -> Toy:
+    """Writes synthetic documents, deletes one, and extracts the others."""
     base = tmp_path_factory.mktemp("toy")
     config = base / "config.toml"
     config.write_text(TOY_CONFIG, encoding="utf-8")
     data, out = base / "data", base / "out"
     with contextlib.redirect_stdout(io.StringIO()):
-        make_synthetic.main(["--config", str(config), "--out", str(data), "--raters", "1"])
+        make_synthetic.main(["--config", str(config), "--out", str(data), "--raters", "2"])
     (data / "docs" / "L2_c" / "criteria.pdf").unlink()
     printed = io.StringIO()
     with contextlib.redirect_stdout(printed):
-        extract_documents.main(["--config", str(config), "--root", str(data), "--out", str(out)])
-    with (out / "documents.csv").open(encoding="utf-8") as fh:
-        rows = list(csv.DictReader(fh))
-    return {"rows": rows, "printed": printed.getvalue()}
+        code = extract_documents.main(["--config", str(config), "--root", str(data), "--out", str(out)])
+    return Toy(rows=read_rows(out / "documents.csv"), code=code, printed=printed.getvalue())
 
 
-def test_same_text_shares_a_group_and_missing_files_are_reported(toy: dict[str, object]) -> None:
-    """Gives two copies of one text the same group and reports the deleted file as not found."""
-    printed = str(toy["printed"]).splitlines()
+def test_same_text_shares_a_group(toy: Toy) -> None:
+    """Gives two copies of one text the same group."""
+    printed = toy.printed.splitlines()
 
-    assert printed[:4] == [
+    words = make_synthetic.DOCUMENT_WORDS
+
+    assert printed[:3] == [
         "# Extracted 2 of 3 documents",
-        f"- criteria L1_a: pages 1 (empty 0); words {make_synthetic.DOCUMENT_WORDS}; characters dropped 0; text group A",
-        f"- criteria L1_b: pages 1 (empty 0); words {make_synthetic.DOCUMENT_WORDS}; characters dropped 0; text group A",
-        "- criteria L2_c: file not found",
+        f"- criteria L1_a: pages 1 (empty 0); words {words}; characters dropped 0; text group A",
+        f"- criteria L1_b: pages 1 (empty 0); words {words}; characters dropped 0; text group A",
     ]
 
 
-def test_rows_hold_the_text(toy: dict[str, object]) -> None:
+def test_missing_file_is_reported(toy: Toy) -> None:
+    """Reports the deleted document as not found."""
+    printed = toy.printed.splitlines()
+
+    assert "- criteria L2_c: file not found" in printed
+
+
+def test_missing_file_makes_the_run_return_one(toy: Toy) -> None:
+    """Returns 1 because one configured document is absent."""
+    code = toy.code
+
+    assert code == 1
+
+
+def test_rows_hold_the_text(toy: Toy) -> None:
     """Writes the extracted text of each document to documents.csv."""
-    words = [len(r["text"].split()) for r in toy["rows"]]  # type: ignore[union-attr]
+    words = [len(r["text"].split()) for r in toy.rows]
 
     assert words == [make_synthetic.DOCUMENT_WORDS] * 2
 
@@ -143,11 +165,12 @@ def test_rows_hold_the_text(toy: dict[str, object]) -> None:
 )
 def test_group_letters_compare_normalised_text(texts: list[str], expected: list[str]) -> None:
     """Compares texts with whitespace runs collapsed."""
-    rows: list[dict[str, object]] = [{"kind": "k", "text": t} for t in texts]
+    documents = [Document(kind="k", set_id="s", source_file="f", pages=1, empty_pages=0, words=1,
+                          dropped_chars=0, text_group="", text=t) for t in texts]
 
-    extract_documents.group_letters(rows)
+    grouped = extract_documents.group_letters(documents)
 
-    assert [r["text_group"] for r in rows] == expected
+    assert [d.text_group for d in grouped] == expected
 
 
 # Cells written column by column, as a table's PDF stores them.
@@ -161,7 +184,7 @@ SIDEWAYS_LABEL = b"BT /F1 10 Tf 0 1 -1 0 20 50 Tm (TASK) Tj ET "
     [(TABLE, "0"), (TABLE + SIDEWAYS_LABEL, "4")],
     ids=["no-sideways-text", "sideways-label"],
 )
-def test_table_rows_stay_together_and_sideways_text_is_counted(
+def test_table_rows_stay_together_with_sideways_text_counted(
     tmp_path: Path, content: bytes, expected_dropped: str
 ) -> None:
     """Reads a table row by row with aligned columns and counts the sideways characters it lacks."""
@@ -174,8 +197,7 @@ def test_table_rows_stay_together_and_sideways_text_is_counted(
     with contextlib.redirect_stdout(io.StringIO()):
         extract_documents.main(["--config", str(config), "--root", str(tmp_path), "--out", str(tmp_path)])
 
-    with (tmp_path / "documents.csv").open(encoding="utf-8") as fh:
-        row = next(csv.DictReader(fh))
+    row = read_rows(tmp_path / "documents.csv")[0]
     lines = [line for line in row["text"].splitlines() if line]
     assert [line.split() for line in lines] == [["A", "B"], ["good", "fair"]]
     assert lines[0].index("B") == lines[1].index("fair")

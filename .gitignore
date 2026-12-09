@@ -1,6 +1,5 @@
-# --- data: never in the repo (only data/synthetic/ is allowed) ---
-data/*
-!data/synthetic/
+# --- data: never in the repo (german_essay_scoring/check_staged.py blocks the same extensions) ---
+data/
 *.csv
 *.tsv
 *.xls
@@ -9,7 +8,6 @@ data/*
 *.pdf
 *.doc
 *.docx
-!data/synthetic/**
 
 # --- outputs and models ---
 outputs/
@@ -25,6 +23,8 @@ results/raw/
 __pycache__/
 *.pyc
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .ipynb_checkpoints/
 .DS_Store
 
