@@ -152,8 +152,10 @@ def test_reference_colour_becomes_a_flag_only_where_filled(toy: dict[str, object
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(12.0, "12"), (" 12\xa0\xa0", "12"), ("12.0", "12"), ("A7", "A7")],
-    ids=["float", "padded-text", "float-text", "code"],
+    [(12.0, "12"), (" 12\xa0\xa0", "12"), ("12.0", "12"), ("A7", "A7"), ("007", "7"), ("00", "0"),
+     ("0.00", "0"), ("\ufeff0", "0")],
+    ids=["float", "padded-text", "float-text", "code", "leading-zeros", "zero-padded-zero",
+         "zero-with-decimals", "zero-width-char"],
 )
 def test_parse_id_normalises_number_formats(value: object, expected: str) -> None:
     """Returns ids as canonical text whatever their cell format."""
@@ -182,8 +184,8 @@ def test_harmonise_reports_mismatching_points_and_code(toy: dict[str, object], t
 
     result = harmonise.harmonise_file(data, spec, config)
 
-    assert result.issues == [{"source_file": "set_b/by_text.xlsx", "source_row": 2,
-                              "column": "pts", "issue": "points_code_mismatch"}]
+    assert result.issues == [{"source_file": "set_b/by_text.xlsx", "source_row": 2, "column": "pts",
+                              "issue": "points_code_mismatch", "task": 1, "is_reference": 1}]
 
 
 @pytest.mark.parametrize(
@@ -229,3 +231,20 @@ def test_missing_column_skips_the_file_and_keeps_going(toy: dict[str, object], t
 
     assert (code, "SKIPPED: no column for points ('pts'); header: rater | label | renamed | stored") == (
         1, next(line.split(": ", 1)[1] for line in printed.getvalue().splitlines() if "SKIPPED" in line))
+
+
+def test_off_scale_reference_scores_are_summarised_by_value(toy: dict[str, object], tmp_path: Path) -> None:
+    """Prints the off-scale values and marks the rows as reference rows, without saving the values."""
+    source = toy["data"] / "set_b/by_text.xlsx"  # type: ignore[operator]
+    wb = openpyxl.load_workbook(source)
+    wb.active.cell(row=2, column=3).value = 6.25  # row 2 is the reference rating of task 1
+    wb.active.cell(row=2, column=4).value = None
+    (tmp_path / "set_b").mkdir()
+    wb.save(tmp_path / "set_b/by_text.xlsx")
+    config = load_config(toy["config"])  # type: ignore[arg-type]
+    spec = next(s for s in config.files if s.set_id == "set_b")
+
+    lines = harmonise.issue_lines(harmonise.harmonise_file(tmp_path, spec, config))
+
+    assert lines == ["    issue points_off_scale: 1 (reference rows 1; by task {'1': 1}); "
+                     "values not on the scale: 6.25"]

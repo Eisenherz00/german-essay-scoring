@@ -19,7 +19,7 @@ import csv
 import re
 import sys
 import tomllib
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +31,8 @@ OUTPUT_COLUMNS = [
 FIELDS = ("rater_id", "criterion_code", "criterion_text", "points", "file_code", "country", "centre")
 TOLERANCE = 1e-9
 MAX_SHOWN_HEADER = 40
+INVISIBLE = re.compile("[\u200b\u200c\u200d\u2060\ufeff]")
+ISSUE_COLUMNS = ["source_file", "source_row", "column", "issue", "task", "is_reference"]
 
 
 class LayoutError(ValueError):
@@ -38,12 +40,13 @@ class LayoutError(ValueError):
 
 
 class RowIssue(Exception):
-    """Signals a row that cannot be harmonised; holds the issue type and the column."""
+    """Signals a row that cannot be harmonised; holds the issue type, the column and an off-scale score."""
 
-    def __init__(self, kind: str, column: str = "") -> None:
+    def __init__(self, kind: str, column: str = "", score: float | None = None) -> None:
         super().__init__(kind)
         self.kind = kind
         self.column = column
+        self.score = score
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -137,7 +140,7 @@ def load_config(path: Path) -> Config:
         raise ValueError(f"scale_rules name unknown scales: {sorted(unknown)}")
     files = tuple(parse_file_spec(f) for f in raw["files"])
     return Config(
-        reference_id=str(raw["reference_id"]),
+        reference_id=parse_id(raw["reference_id"]),
         zero_tokens=frozenset(raw.get("zero_tokens", [])),
         missing_tokens=frozenset(raw.get("missing_tokens", [])),
         flags=dict(raw.get("flags", {})),
@@ -168,12 +171,12 @@ def clean_text(value: object) -> str:
 
 
 def parse_id(value: object) -> str:
-    """Returns an id as canonical text: integral numbers without ".0", text stripped."""
+    """Returns an id as canonical text: whole numbers without leading zeros or ".0", text stripped."""
     if isinstance(value, float) and value.is_integer():
         return str(int(value))
-    text = clean_text(value)
-    if re.fullmatch(r"\d+\.0", text):
-        return text[:-2]
+    text = INVISIBLE.sub("", clean_text(value))
+    if re.fullmatch(r"\d+(\.0+)?", text):
+        return str(int(text.split(".")[0]))
     return text
 
 
@@ -212,7 +215,7 @@ def band_of(value: float, levels: tuple[float, ...], kind: str, column: str) -> 
     for band, level in enumerate(levels):
         if abs(level - value) < TOLERANCE:
             return band
-    raise RowIssue(kind, column)
+    raise RowIssue(kind, column, score=value)
 
 
 # --- row harmonisation ----------------------------------------------------------
@@ -357,24 +360,40 @@ class FileResult:
     rows: list[dict[str, object]]
     issues: list[dict[str, object]]
     read: int
+    off_scale: dict[str, set[float]]  # issue type -> score values not on the scale; printed, never saved
+
+
+def issue_record(cells: dict[str, object], spec: FileSpec, config: Config, number: int,
+                 issue: RowIssue) -> dict[str, object]:
+    """Describes a failed row by position, issue type, task and reference marker, never by value."""
+    try:
+        task: object = resolve_item(cells, spec, config).task
+    except RowIssue:
+        task = ""
+    rater = cells.get("rater_id")
+    is_reference = "" if rater is None else int(parse_id(rater) == config.reference_id)
+    return {"source_file": spec.path, "source_row": number, "column": issue.column,
+            "issue": issue.kind, "task": task, "is_reference": is_reference}
 
 
 def harmonise_file(root: Path, spec: FileSpec, config: Config) -> FileResult:
     """Harmonises one workbook, numbering repeated ratings of the same rater and item as attempts."""
     rows, issues, read = [], [], 0
+    off_scale: dict[str, set[float]] = defaultdict(set)
     attempts: Counter[tuple[str, int, int, str]] = Counter()
     for number, cells, fill in iter_rows(root / spec.path, spec):
         read += 1
         try:
             out = harmonise_row(cells, fill, spec, config)
         except RowIssue as issue:
-            issues.append({"source_file": spec.path, "source_row": number,
-                           "column": issue.column, "issue": issue.kind})
+            issues.append(issue_record(cells, spec, config, number, issue))
+            if issue.score is not None:
+                off_scale[issue.kind].add(issue.score)
             continue
         key = (str(out["rater_id"]), int(out["task"]), int(out["performance"]), str(out["criterion"]))
         attempts[key] += 1
         rows.append(out | {"attempt": attempts[key], "source_file": spec.path, "source_row": number})
-    return FileResult(rows=rows, issues=issues, read=read)
+    return FileResult(rows=rows, issues=issues, read=read, off_scale=dict(off_scale))
 
 
 def summary_lines(spec: FileSpec, result: FileResult) -> list[str]:
@@ -383,11 +402,29 @@ def summary_lines(spec: FileSpec, result: FileResult) -> list[str]:
     reference = sum(int(r["is_reference"]) for r in result.rows)
     repeated = sum(1 for r in result.rows if int(r["attempt"]) > 1)
     flags = Counter(str(r["flag"]) or "none" for r in result.rows)
-    kinds = Counter(str(i["issue"]) for i in result.issues)
+    unmatched = sum(1 for r in result.rows if r["flag"] == "reference" and not r["is_reference"])
     line = (f"- {spec.level} {spec.year} ({spec.set_id}): read {result.read}, kept {len(result.rows)}, "
             f"raters {len(raters)}, reference rows {reference}, repeated ratings {repeated}, "
             f"flags {dict(sorted(flags.items()))}")
-    return [line] + [f"    issue {k}: {n}" for k, n in sorted(kinds.items())]
+    lines = [line]
+    if unmatched:
+        lines.append(f"    reference-coloured rows whose id is not the reference id: {unmatched}")
+    return lines + issue_lines(result)
+
+
+def issue_lines(result: FileResult) -> list[str]:
+    """Returns one count-only line per issue type, with tasks, reference rows and off-scale values."""
+    lines = []
+    for kind in sorted({str(i["issue"]) for i in result.issues}):
+        group = [i for i in result.issues if i["issue"] == kind]
+        tasks = Counter(str(i["task"]) or "?" for i in group)
+        reference = sum(1 for i in group if i["is_reference"] == 1)
+        line = (f"    issue {kind}: {len(group)} (reference rows {reference}; "
+                f"by task {dict(sorted(tasks.items()))})")
+        if values := result.off_scale.get(kind):
+            line += "; values not on the scale: " + ", ".join(f"{v:g}" for v in sorted(values))
+        lines.append(line)
+    return lines
 
 
 def write_csv(path: Path, rows: list[dict[str, object]], columns: list[str]) -> None:
@@ -420,7 +457,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         lines += summary_lines(spec, result)
     args.out.mkdir(parents=True, exist_ok=True)
     write_csv(args.out / "ratings.csv", all_rows, OUTPUT_COLUMNS)
-    write_csv(args.out / "issues.csv", all_issues, ["source_file", "source_row", "column", "issue"])
+    write_csv(args.out / "issues.csv", all_issues, ISSUE_COLUMNS)
     print(f"# Harmonised {len(all_rows)} ratings from {len(config.files) - skipped} of "
           f"{len(config.files)} files; {skipped} files skipped; {len(all_issues)} row issues")
     print("\n".join(lines))
