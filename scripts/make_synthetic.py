@@ -13,8 +13,9 @@ round(reference + s_r + Normal(0, NOISE_SD)) clipped to 0..4. Raters with
 rater who appears twice and one rater who skips the last task.
 
 If the config has an [essays] table with [essays.synthetic.LEVEL] tables (keys: file,
-heading; templates with {task} and {performance}), it also writes one one-page PDF
-per item and set, under <out>/<essays.subdir>/<set_id>/, holding the heading line and
+heading; templates with {task} and {performance}; a heading may hold several lines
+separated by \n), it also writes one one-page PDF per item and set, under
+<out>/<essays.subdir>/<set_id>/, holding the heading lines and
 about 100 random German words (with umlauts and sharp s).
 
 Quirks a [[files]] entry may list: "zero_as_token" (writes the first zero token
@@ -186,7 +187,7 @@ def write_essays(config_path: Path, config: Config, out: Path, rng: random.Rando
         keys = sorted({(i.task, i.performance) for i in config.code_items.values() if i.level == level})
         for task, performance in keys:
             names = {k: v.format(task=task, performance=performance) for k, v in templates[level].items()}
-            write_text_pdf(out / essays["subdir"] / set_id / names["file"], [names["heading"], *fake_essay(rng)])
+            write_text_pdf(out / essays["subdir"] / set_id / names["file"], [*names["heading"].split("\n"), *fake_essay(rng)])
             written += 1
     return written
 

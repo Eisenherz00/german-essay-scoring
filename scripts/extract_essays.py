@@ -6,11 +6,11 @@ harmonise.py reads:
     [essays]
     subdir = "<folder under --root holding one folder per set>"
     file_pattern = '<regex on the file name with groups task and performance>'
-    heading_pattern = '<regex for lines to drop, e.g. the heading naming task and example>'
+    heading_pattern = '<regex for header lines to drop, e.g. the lines naming exam, task and example>'
     level_pattern = '<regex on the set folder name with group level>'
 
 The set id is the name of the first folder below subdir. Each output row is one
-essay: level, set_id, task, performance, source_file, pages, words, heading_found, text.
+essay: level, set_id, task, performance, source_file, pages, words, header_lines, text.
 
 essays.csv, written to --out, holds the essay texts: it stays on the server.
 The printed summary holds counts and file names only, so it is safe to share.
@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 OUTPUT_COLUMNS = ["level", "set_id", "task", "performance", "source_file", "pages", "words",
-                  "heading_found", "text"]
+                  "header_lines", "text"]
 MAX_LISTED_FILES = 20
 
 
@@ -72,23 +72,23 @@ def pdf_pages(path: Path) -> list[str]:
 
 
 def essay_text(pages: list[str], layout: EssayLayout) -> tuple[str, bool]:
-    """Joins the pages, drops heading lines and blank edges, and strips line ends.
+    """Joins the pages, drops header lines and blank edges, and strips line ends.
 
     Args:
         pages: Page texts.
         layout: The essay layout.
 
     Returns:
-        The essay text and whether a heading line was found.
+        The essay text and the number of header lines dropped.
     """
     lines = [line.rstrip() for page in pages for line in page.splitlines()]
     kept = [line for line in lines if not layout.heading_pattern.match(line)]
-    heading_found = len(kept) < len(lines)
+    header_lines = len(lines) - len(kept)
     while kept and not kept[0].strip():
         kept.pop(0)
     while kept and not kept[-1].strip():
         kept.pop()
-    return "\n".join(kept), heading_found
+    return "\n".join(kept), header_lines
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -111,12 +111,12 @@ def extract(root: Path, layout: EssayLayout) -> Extraction:
             unmatched.append(str(relative))
             continue
         pages = pdf_pages(path)
-        text, heading = essay_text(pages, layout)
+        text, header_lines = essay_text(pages, layout)
         essays.append({
             "level": level_match["level"], "set_id": relative.parts[0],
             "task": int(name_match["task"]), "performance": int(name_match["performance"]),
             "source_file": str(relative), "pages": len(pages), "words": len(text.split()),
-            "heading_found": int(heading), "text": text,
+            "header_lines": header_lines, "text": text,
         })
     return Extraction(essays=essays, unmatched=unmatched)
 
@@ -136,12 +136,13 @@ def summary_lines(result: Extraction, rated: set[tuple[str, int, int]] | None) -
         group = [e for e in result.essays if e["set_id"] == set_id]
         words = sorted(int(e["words"]) for e in group)
         pages = [int(e["pages"]) for e in group]
+        headers = [int(e["header_lines"]) for e in group]
         tasks = Counter(int(e["task"]) for e in group)
         lines.append(
             f"- {set_id}: essays {len(group)} (by task {dict(sorted(tasks.items()))}); "
             f"pages min/max {min(pages)}/{max(pages)}; words min/median/max "
             f"{words[0]}/{statistics.median(words):g}/{words[-1]}; "
-            f"heading found {sum(int(e['heading_found']) for e in group)}/{len(group)}; "
+            f"header lines dropped min/max {min(headers)}/{max(headers)}; "
             f"empty {sum(1 for w in words if w == 0)}")
     if rated is not None:
         with_ratings = sum(1 for k in keys if k in rated)

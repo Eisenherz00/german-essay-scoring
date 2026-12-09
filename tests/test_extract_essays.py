@@ -46,12 +46,12 @@ file_code = "stored"
 [essays]
 subdir = "essays"
 file_pattern = 'Task\\s*(?P<task>\\d+)_Example\\s*(?P<performance>\\d+)\\.pdf$'
-heading_pattern = '^\\s*Task \\d+ Example \\d+\\s*$'
+heading_pattern = '^\\s*(?:EXAM L\\d|Task \\d+|Example \\d+)\\s*$'
 level_pattern = '^(?P<level>L\\d)_'
 
 [essays.synthetic.L1]
 file = "Task {task}_Example {performance}.pdf"
-heading = "Task {task} Example {performance}"
+heading = "EXAM L1\\nTask {task}\\n\\nExample {performance}"
 """
 ESSAYS = 2 * 3  # tasks x performances
 
@@ -85,11 +85,11 @@ def test_every_synthetic_essay_is_extracted(toy: dict[str, object]) -> None:
 
 
 def test_extracted_text_drops_the_heading_and_keeps_umlauts(toy: dict[str, object]) -> None:
-    """Removes the heading line and keeps the roughly 100 words of German text intact."""
+    """Removes the three header lines and keeps the roughly 100 words of German text intact."""
     essays = toy["result"].essays  # type: ignore[union-attr]
 
-    assert ([(e["heading_found"], e["words"], "Example" in str(e["text"])) for e in essays]
-            == [(1, make_synthetic.ESSAY_WORDS, False)] * ESSAYS)
+    assert ([(e["header_lines"], e["words"], "Example" in str(e["text"])) for e in essays]
+            == [(3, make_synthetic.ESSAY_WORDS, False)] * ESSAYS)
 
 
 def test_summary_links_essays_to_ratings_and_lists_unmatched_files(toy: dict[str, object]) -> None:
@@ -102,11 +102,11 @@ def test_summary_links_essays_to_ratings_and_lists_unmatched_files(toy: dict[str
 
 @pytest.mark.parametrize(
     ("pages", "expected"),
-    [(["Task 1 Example 2\nfirst line\nsecond line"], ("first line\nsecond line", True)),
-     (["\n  first line  \n\n", "second page\n"], ("  first line\n\nsecond page", False))],
+    [(["Task 1 Example 2\nfirst line\nsecond line"], ("first line\nsecond line", 1)),
+     (["\n  first line  \n\n", "second page\n"], ("  first line\n\nsecond page", 0))],
     ids=["heading-dropped", "no-heading-blank-edges-trimmed"],
 )
-def test_essay_text_cleans_lines(pages: list[str], expected: tuple[str, bool]) -> None:
+def test_essay_text_cleans_lines(pages: list[str], expected: tuple[str, int]) -> None:
     """Drops heading lines and blank edges, strips line ends and joins pages."""
     layout = EssayLayout(subdir="", file_pattern=extract_essays.re.compile("x"),
                          heading_pattern=extract_essays.re.compile(r"^Task \d+ Example \d+$"),
