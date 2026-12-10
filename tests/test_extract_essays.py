@@ -1,144 +1,106 @@
-"""Tests for german_essay_scoring.extract_essays on synthetic essay PDFs of a neutral toy layout."""
+"""Tests for german_essay_scoring.extract_essays with a fake model on toy essay PDFs."""
 
-import contextlib
-import io
-import re
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
+from make_synthetic import write_text_pdf
 
-from german_essay_scoring import extract_essays, harmonise, make_synthetic
-from german_essay_scoring.config import EssayLayout, load_config, require
-from german_essay_scoring.extract_essays import Extraction, essay_text
+from german_essay_scoring import extract_essays
+from german_essay_scoring.extract_essays import essay_text, header_numbers
+from german_essay_scoring.tables import Row, read_rows
 
 TOY_CONFIG = """
-reference_id = "0"
-text_pattern = '^(?P<task>\\d)(?P<performance>\\d)(?P<criterion>\\w+)$'
-
-[scales.wide]
-file_codes = [0, 5, 10, 15, 20]
-points = [0, 2.5, 5, 7.5, 10]
-
-[[code_blocks]]
-level = "L1"
-first_code = 100
-tasks = [1, 2]
-performances = [1, 2, 3]
-criteria = ["alpha", "beta"]
-
-[[scale_rules]]
-level = "L1"
-tasks = [1, 2]
-criteria = ["alpha", "beta"]
-scale = "wide"
-
-[[files]]
-path = "ratings/set_a.xlsx"
-level = "L1"
-year = 2020
-set_id = "L1_set_a"
-criterion_source = "code"
-[files.columns]
-rater_id = "rater"
-criterion_code = "crit"
-file_code = "stored"
-
 [essays]
 subdir = "essays"
-file_pattern = 'Task\\s*(?P<task>\\d+)_Example\\s*(?P<performance>\\d+)\\.pdf$'
-heading_pattern = '^\\s*(?:EXAM L\\d|Task \\d+|Example \\d+)\\s*$'
+file_pattern = 'Task (?P<task>\\d+)_Example (?P<performance>\\d+)\\.pdf$'
 level_pattern = '^(?P<level>L\\d)_'
-
-[essays.synthetic.L1]
-file = "Task {task}_Example {performance}.pdf"
-heading = "EXAM L1\\nTask {task}\\n\\nExample {performance}"
 """
-ESSAYS = 2 * 3  # tasks x performances
+AN_ESSAY = "L1_a/Task 1_Example 2.pdf"
+FIRST_LINE_IS_HEADER = '{"header_lines": [1]}'
 
 
 @dataclass(frozen=True, kw_only=True)
-class Toy:
-    """Holds the extraction, exit code and print-out of one run on synthetic data."""
+class Run:
+    """Holds the exit code, table rows and print-out of one run."""
 
-    result: Extraction
     code: int
+    rows: list[Row]
     printed: str
 
 
-@pytest.fixture(scope="module")
-def toy(tmp_path_factory: pytest.TempPathFactory) -> Toy:
-    """Writes synthetic workbooks and essay PDFs plus one stray PDF, harmonises them and extracts them."""
-    base = tmp_path_factory.mktemp("toy")
-    config = base / "config.toml"
+def run(tmp_path: Path, capsys: pytest.CaptureFixture[str], files: list[str], answer: str) -> Run:
+    """Extracts PDFs of the same three lines with a model that always gives the same answer."""
+    for name in files:
+        write_text_pdf(tmp_path / "data" / "essays" / name, ["Task 1", "Grüße, ich gehen Haus", "Anna"])
+    (tmp_path / "data" / "essays").mkdir(parents=True, exist_ok=True)
+    config = tmp_path / "config.toml"
     config.write_text(TOY_CONFIG, encoding="utf-8")
-    data, out = base / "data", base / "out"
-    (data / "essays" / "notes.pdf").parent.mkdir(parents=True)
-    make_synthetic.write_text_pdf(data / "essays" / "notes.pdf", ["not an essay"])
-    with contextlib.redirect_stdout(io.StringIO()):
-        make_synthetic.main(["--config", str(config), "--out", str(data), "--raters", "3"])
-        harmonise.main(["--config", str(config), "--root", str(data), "--out", str(out)])
-    printed = io.StringIO()
-    with contextlib.redirect_stdout(printed):
-        code = extract_essays.main(["--config", str(config), "--root", str(data),
-                                    "--ratings", str(out / "ratings.csv"), "--out", str(out)])
-    result = extract_essays.extract(data, require(load_config(config).essays, "essays"))
-    return Toy(result=result, code=code, printed=printed.getvalue())
+    argv = ["--config", str(config), "--root", str(tmp_path / "data"), "--model", "any", "--out", str(tmp_path)]
+    code = extract_essays.main(argv, lambda name: lambda prompt: answer)
+    return Run(code=code, rows=read_rows(tmp_path / "essays.csv"), printed=capsys.readouterr().out)
 
 
-def test_every_synthetic_essay_is_extracted(toy: Toy) -> None:
-    """Finds one essay per task and performance, with its keys taken from folder and file name."""
-    keys = sorted((e.level, e.set_id, e.task, e.performance) for e in toy.result.essays)
+def test_essay_is_written_unchanged_without_its_header(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Keeps learner errors and umlauts, and takes the ids from folder and file name."""
+    result = run(tmp_path, capsys, [AN_ESSAY], FIRST_LINE_IS_HEADER)
 
-    assert keys == [("L1", "L1_set_a", t, p) for t in (1, 2) for p in (1, 2, 3)]
-
-
-def test_extracted_text_drops_the_heading(toy: Toy) -> None:
-    """Removes the three header lines and keeps the roughly 100 words of text."""
-    counts = [(e.header_lines, e.words, "Example" in e.text) for e in toy.result.essays]
-
-    assert counts == [(3, make_synthetic.ESSAY_WORDS, False)] * ESSAYS
+    assert [(r["level"], r["set_id"], r["task"], r["performance"], r["text"]) for r in result.rows] == [
+        ("L1", "L1_a", "1", "2", "Grüße, ich gehen Haus\nAnna")]
 
 
-def test_extracted_text_keeps_umlauts(toy: Toy) -> None:
-    """Reads umlauts and sharp s from the PDFs unchanged."""
-    letters = set("".join(e.text for e in toy.result.essays))
+def test_summary_never_prints_the_essay(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Keeps the essay text out of the print-out."""
+    result = run(tmp_path, capsys, [AN_ESSAY], '{"header_lines": []}')
 
-    assert letters >= set("äöüßÄÖ")
-
-
-def test_summary_links_essays_to_ratings(toy: Toy) -> None:
-    """Reports that every essay has ratings and every rated item an essay."""
-    printed = toy.printed
-
-    assert "- link to ratings: essays with ratings 6/6; rated items without an essay 0" in printed
-
-
-def test_summary_lists_unmatched_files(toy: Toy) -> None:
-    """Names the PDF that does not match the pattern."""
-    printed = toy.printed
-
-    assert "    notes.pdf" in printed
-
-
-def test_unmatched_file_makes_the_run_return_one(toy: Toy) -> None:
-    """Returns 1 because one PDF does not match the pattern."""
-    code = toy.code
-
-    assert code == 1
+    assert "Haus" not in result.printed
 
 
 @pytest.mark.parametrize(
-    ("pages", "expected"),
-    [(["Task 1 Example 2\nfirst line\nsecond line"], ("first line\nsecond line", 1)),
-     (["\n  first line  \n\n", "second page\n"], ("  first line\n\nsecond page", 0))],
-    ids=["heading-dropped", "no-heading-blank-edges-trimmed"],
+    ("files", "answer", "expected"),
+    [([AN_ESSAY], FIRST_LINE_IS_HEADER, 0), ([AN_ESSAY], "sorry", 1),
+     ([AN_ESSAY, "notes.pdf"], FIRST_LINE_IS_HEADER, 1),
+     ([AN_ESSAY, "L1_a/copy/Task 1_Example 2.pdf"], FIRST_LINE_IS_HEADER, 1), ([], FIRST_LINE_IS_HEADER, 1)],
+    ids=["good", "unusable-answer", "unmatched-name", "duplicate-key", "no-essay"],
 )
-def test_essay_text_cleans_lines(pages: list[str], expected: tuple[str, int]) -> None:
-    """Drops heading lines and blank edges, strips line ends and joins pages."""
-    layout = EssayLayout(subdir="", file_pattern=re.compile("x"),
-                         heading_pattern=re.compile(r"^Task \d+ Example \d+$"),
-                         level_pattern=re.compile("x"), synthetic={})
+def test_exit_code_reports_missing_or_ambiguous_essays(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], files: list[str], answer: str, expected: int) -> None:
+    """Returns 0 only when every PDF gave its own essay."""
+    result = run(tmp_path, capsys, files, answer)
 
-    text = essay_text(pages, layout)
+    assert result.code == expected
 
-    assert text == expected
+
+def test_line_dropped_below_the_top_is_reported(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Names the file in which the model dropped a line from inside the essay."""
+    result = run(tmp_path, capsys, [AN_ESSAY], '{"header_lines": [1, 3]}')
+
+    assert f"please check: 1\n    {AN_ESSAY}" in result.printed
+
+
+def test_essay_text_keeps_paragraph_breaks() -> None:
+    """Numbers only lines with text, keeps blank lines inside the essay and trims them at its edges."""
+    found = essay_text(["Task 1\n\nfirst\n\nsecond\n\n"], lambda prompt: FIRST_LINE_IS_HEADER)
+
+    assert found == ("first\n\nsecond", {1})
+
+
+def test_pdf_without_text_is_unusable() -> None:
+    """Returns None for a PDF without a text layer, without asking the model for lines that do not exist."""
+    found = essay_text([""], lambda prompt: FIRST_LINE_IS_HEADER)
+
+    assert found is None
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [('```json\n{"header_lines": [1, 2]}\n```', {1, 2}), ('{"header_lines": []}', set()), ("", None),
+     ("prose", None), ('{"lines": [1]}', None), ('{"header_lines": ["1"]}', None),
+     ('{"header_lines": [4]}', None), ('{"header_lines": [1, 2, 3]}', None), ('{"header_lines": [1', None)],
+    ids=["fenced", "no-header", "empty", "prose", "wrong-key", "text-number", "no-such-line", "all-lines", "cut-off"],
+)
+def test_header_numbers_accepts_only_possible_lines(answer: str, expected: set[int] | None) -> None:
+    """Reads line numbers from a three-line text and rejects impossible answers."""
+    numbers = header_numbers(answer, 3)
+
+    assert numbers == expected

@@ -28,7 +28,7 @@ instead of 0), "id_as_padded_text" (writes ids as text with spaces and
 non-breaking spaces).
 
 Usage:
-    python -m german_essay_scoring.make_synthetic --config private/config.toml --out private/synthetic \\
+    PYTHONPATH=. python tests/make_synthetic.py --config private/config.toml --out private/synthetic \\
         --raters 30 --seed 1
 """
 

@@ -5,10 +5,11 @@ import io
 from dataclasses import dataclass
 from pathlib import Path
 
+import make_synthetic
 import pytest
 from pdf_helpers import write_pdf
 
-from german_essay_scoring import extract_documents, make_synthetic
+from german_essay_scoring import extract_documents
 from german_essay_scoring.extract_documents import Document
 from german_essay_scoring.tables import Row, read_rows
 

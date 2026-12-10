@@ -5,6 +5,7 @@ import io
 from dataclasses import dataclass
 from pathlib import Path
 
+import make_synthetic
 import pytest
 
 from german_essay_scoring import build_data
@@ -44,7 +45,6 @@ file_code = "stored"
 [essays]
 subdir = "essays"
 file_pattern = 'Task\\s*(?P<task>\\d+)_Example\\s*(?P<performance>\\d+)\\.pdf$'
-heading_pattern = '^\\s*Task \\d+ Example \\d+\\s*$'
 level_pattern = '^(?P<level>L\\d)_'
 
 [essays.synthetic.L1]
@@ -78,8 +78,9 @@ def built(tmp_path_factory: pytest.TempPathFactory) -> Built:
     config.write_text(TOY_CONFIG, encoding="utf-8")
     printed = io.StringIO()
     with contextlib.redirect_stdout(printed):
-        code = build_data.main(["--config", str(config), "--synthetic", str(base / "synthetic"),
-                                "--out", str(base / "out")])
+        make_synthetic.main(["--config", str(config), "--out", str(base / "synthetic")])
+        code = build_data.main(["--config", str(config), "--root", str(base / "synthetic"), "--model", "any",
+                                "--out", str(base / "out")], lambda name: lambda prompt: '{"header_lines": [1]}')
     return Built(code=code, out=base / "out", printed=printed.getvalue())
 
 
@@ -98,7 +99,7 @@ def test_unconfigured_step_is_skipped(built: Built) -> None:
     """Skips the task step, whose table is absent from the config, and writes no task folder."""
     printed = built.printed
 
-    assert ("skipped: no [tasks] table in the config" in printed, (built.out / "tasks").exists()) == (True, False)
+    assert ("## tasks\nskipped: not in the config" in printed, (built.out / "tasks").exists()) == (True, False)
 
 
 def test_build_without_problems_returns_zero(built: Built) -> None:
@@ -109,9 +110,9 @@ def test_build_without_problems_returns_zero(built: Built) -> None:
 
 
 def test_without_any_data_folder_it_stops(tmp_path: Path) -> None:
-    """Stops with a message when neither --root, --synthetic nor data_root is given."""
+    """Stops with a message when neither --root nor data_root is given."""
     config = tmp_path / "config.toml"
     config.write_text(TOY_CONFIG, encoding="utf-8")
 
     with pytest.raises(SystemExit, match="data_root"):
-        build_data.main(["--config", str(config), "--out", str(tmp_path / "out")])
+        build_data.main(["--config", str(config), "--model", "any", "--out", str(tmp_path / "out")])

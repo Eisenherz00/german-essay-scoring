@@ -57,7 +57,7 @@ class FileSpec:
     criterion_source: str  # one of CRITERION_SOURCES
     columns: dict[str, str]
     quirks: tuple[str, ...]
-    fills: str  # one of FILLS; used by make_synthetic
+    fills: str  # one of FILLS; used by tests/make_synthetic.py
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -99,7 +99,6 @@ class EssayLayout:
 
     subdir: str
     file_pattern: re.Pattern[str]
-    heading_pattern: re.Pattern[str]
     level_pattern: re.Pattern[str]
     synthetic: dict[str, EssayTemplate]  # level -> template
 
@@ -288,14 +287,14 @@ def load_essays(raw: Raw) -> EssayLayout:
     """Reads the [essays] table.
 
     Keys: subdir (folder under the data root holding one folder per set), file_pattern
-    (regex on the file name with groups task and performance), heading_pattern (regex
-    for header lines to drop), level_pattern (regex on the set folder name with group
-    level), and [essays.synthetic.LEVEL] tables for make_synthetic (file, heading:
-    templates with {task} and {performance}; a heading may hold several lines).
+    (regex on the file name with groups task and performance), level_pattern (regex on
+    the set folder name with group level), and [essays.synthetic.LEVEL] tables
+    for tests/make_synthetic.py (file, heading: templates with {task} and
+    {performance}; a heading may hold several lines).
     """
     return EssayLayout(
         subdir=raw["subdir"], file_pattern=re.compile(raw["file_pattern"]),
-        heading_pattern=re.compile(raw["heading_pattern"]), level_pattern=re.compile(raw["level_pattern"]),
+        level_pattern=re.compile(raw["level_pattern"]),
         synthetic={level: EssayTemplate(file=t["file"], heading=t["heading"])
                    for level, t in raw.get("synthetic", {}).items()},
     )
@@ -308,7 +307,7 @@ def load_tasks(raw: Raw) -> TaskLayout:
     (regex for the line that starts a task, with group task, optional group minutes),
     header_pattern (regex for header and footer lines to drop), level_pattern (regex on
     the set id with group level), [[tasks.files]] (set_id, path, optional text used
-    instead of the file) and [tasks.synthetic.LEVEL] tables for make_synthetic
+    instead of the file) and [tasks.synthetic.LEVEL] tables for tests/make_synthetic.py
     (header, task_line with {task} and {minutes}, minutes: one per task).
 
     Raises:

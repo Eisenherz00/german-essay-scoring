@@ -6,10 +6,11 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import make_synthetic
 import pytest
 from pdf_helpers import write_pdf
 
-from german_essay_scoring import extract_tasks, harmonise, make_synthetic
+from german_essay_scoring import extract_tasks, harmonise
 from german_essay_scoring.config import ConfigError, TaskLayout, load_config
 from german_essay_scoring.extract_tasks import split_sheet
 from german_essay_scoring.pdf import layout_page_texts

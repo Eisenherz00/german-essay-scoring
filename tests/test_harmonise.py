@@ -5,10 +5,11 @@ import io
 from dataclasses import dataclass
 from pathlib import Path
 
+import make_synthetic
 import openpyxl
 import pytest
 
-from german_essay_scoring import harmonise, make_synthetic
+from german_essay_scoring import harmonise
 from german_essay_scoring.config import FileSpec, RatingLayout, canonical_id, load_config, require
 from german_essay_scoring.harmonise import Issue, Rating, RowIssue, band_of, normalise_header
 from german_essay_scoring.tables import Row, read_rows
