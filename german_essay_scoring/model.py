@@ -5,7 +5,7 @@ Needs torch, transformers and accelerate, which the Makefile adds; the model mus
 
 from collections.abc import Callable
 
-MAX_NEW_TOKENS = 256
+MAX_NEW_TOKENS = 1500
 
 type Generate = Callable[[str], str]
 

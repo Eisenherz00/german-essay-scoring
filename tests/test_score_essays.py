@@ -8,6 +8,7 @@ import pytest
 
 from german_essay_scoring import score_essays
 from german_essay_scoring.score_essays import (
+    CONTEXTS,
     Case,
     examples_for,
     parse_bands,
@@ -43,9 +44,9 @@ def tables(tmp_path: Path) -> Path:
     return tmp_path
 
 
-def run(tables: Path, answer: str) -> int:
+def run(tables: Path, answer: str, *options: str) -> int:
     """Scores the toy essay with a model that always gives the same answer."""
-    return score_essays.main(["--tables", str(tables), "--model", "org/m", "--out", str(tables / "scores")],
+    return score_essays.main(["--tables", str(tables), "--model", "org/m", "--out", str(tables / "scores"), *options],
                              lambda name: lambda prompt: answer)
 
 
@@ -69,7 +70,28 @@ def test_scores_are_written_with_their_reference(tables: Path) -> None:
 
     rows = read_rows(tables / "scores/org--m/scores.csv")
 
-    assert [(r["criterion"], r["band"], r["reference"]) for r in rows] == [("alpha", "4", "3"), ("beta", "3", "")] * 3
+    expected = [("alpha", "4", "3"), ("beta", "3", "")] * len(CONTEXTS)
+    assert [(r["criterion"], r["band"], r["reference"]) for r in rows] == expected
+
+
+def test_run_of_one_context_keeps_the_scores_of_the_others(tables: Path) -> None:
+    """Replaces the bands of the context that runs again, and no others."""
+    run(tables, GOOD_ANSWER)
+
+    run(tables, '{"alpha": "E", "beta": "E"}', "--context", "reasons")
+
+    rows = read_rows(tables / "scores/org--m/scores.csv")
+    assert [(r["context"], r["band"], r["reference"]) for r in rows if r["criterion"] == "alpha"] == [
+        ("criteria", "4", "3"), ("rubric", "4", "3"), ("examples", "4", "3"), ("reasons", "0", "3")]
+
+
+def test_answers_are_written_in_full(tables: Path) -> None:
+    """Keeps the model's reasons next to its bands."""
+    run(tables, f"a reason\n{GOOD_ANSWER}", "--context", "reasons")
+
+    rows = read_rows(tables / "scores/org--m/answers.csv")
+
+    assert [(r["context"], r["answer"]) for r in rows] == [("reasons", f"a reason\n{GOOD_ANSWER}")]
 
 
 def test_summary_shows_agreement_without_the_essay(tables: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -101,10 +123,12 @@ def test_essay_without_its_material_stops_the_run(tables: Path, table: str) -> N
 
 @pytest.mark.parametrize(
     ("answer", "expected"),
-    [('```json\n{"Alpha": " a ", "beta": "E"}\n```', {"alpha": 4, "beta": 0}), ('{"alpha": "A"}', None),
+    [("a reason with {braces}\n" + GOOD_ANSWER, {"alpha": 4, "beta": 3}),
+     ('```json\n{"Alpha": " a ", "beta": "E"}\n```', {"alpha": 4, "beta": 0}), ('{"alpha": "A"}', None),
      ('{"alpha": "A", "beta": "F"}', None), ('{"alpha": "A", "beta": 3}', None),
      ('{"alpha": "A", "beta": ""}', None), ('{"alpha": "A", "beta": "AB"}', None), ("", None)],
-    ids=["fenced-and-untidy", "missing-criterion", "unknown-letter", "number", "empty-letter", "two-letters", "empty"],
+    ids=["after-reasons", "fenced-and-untidy", "missing-criterion", "unknown-letter", "number", "empty-letter",
+         "two-letters", "empty"],
 )
 def test_parse_bands_accepts_only_complete_answers(answer: str, expected: dict[str, int] | None) -> None:
     """Reads one band per criterion or rejects the whole answer."""
@@ -114,7 +138,8 @@ def test_parse_bands_accepts_only_complete_answers(answer: str, expected: dict[s
 
 
 @pytest.mark.parametrize(
-    ("context", "expected"), [("criteria", (False, False)), ("rubric", (True, False)), ("examples", (True, True))],
+    ("context", "expected"), [("criteria", (False, False)), ("rubric", (True, False)), ("examples", (True, True)),
+                            ("reasons", (True, True))],
 )
 def test_each_context_shows_more(context: str, expected: tuple[bool, bool]) -> None:
     """Adds the rating criteria, then rated examples."""
@@ -125,7 +150,17 @@ def test_each_context_shows_more(context: str, expected: tuple[bool, bool]) -> N
     assert ("die Kriterien" in prompt, "ein anderer Text" in prompt) == expected
 
 
-@pytest.mark.parametrize("context", ["criteria", "rubric", "examples"])
+@pytest.mark.parametrize(
+    ("context", "expected"), [("examples", False), ("reasons", True)], ids=["bands-only", "reasons-first"],
+)
+def test_only_the_reasons_context_asks_for_reasons(context: str, expected: bool) -> None:
+    """Asks for the evidence before the bands in one context alone."""
+    prompt = prompt_for(A_CASE, [A_CASE], context)
+
+    assert ("First write one short paragraph per criterion" in prompt) == expected
+
+
+@pytest.mark.parametrize("context", list(CONTEXTS))
 def test_prompt_never_shows_the_essays_own_rating(context: str) -> None:
     """Keeps the reference of the essay to rate out of its prompt."""
     prompt = prompt_for(A_CASE, [A_CASE], context)

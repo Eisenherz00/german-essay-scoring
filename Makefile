@@ -10,7 +10,7 @@ data:   # every table from the real data, into outputs/ (data server; needs GPUs
 	$(GPU_RUN) -m german_essay_scoring.build_data --config $(CONFIG) --model $(MODEL) --out outputs
 
 score:  # the MODEL's bands for every essay, and their agreement with the reference (after make data)
-	$(GPU_RUN) -m german_essay_scoring.score_essays --model $(MODEL) --tables outputs --out outputs/scores
+	$(GPU_RUN) -m german_essay_scoring.score_essays --model $(MODEL) --tables outputs --out outputs/scores $(if $(CONTEXT),--context $(CONTEXT))
 
 baseline:  # the same comparison for a traditional method, without a language model (after make data)
 	uv run python -m german_essay_scoring.baseline --tables outputs --out outputs/scores

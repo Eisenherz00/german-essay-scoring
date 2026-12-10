@@ -22,7 +22,8 @@ make analyse    # places the model among the human raters and lists its errors
 `make data` writes ratings, essays, task prompts and reference documents to `outputs/`. All
 commands print counts, ids, file names and agreement figures only; the tables hold texts and ratings, so
 they stay on the server. Set another model or GPU with
-`make score MODEL=<Hugging Face id> GPU=0`.
+`make score MODEL=<Hugging Face id> GPU=0`. `make score CONTEXT=reasons` runs a single context, here the
+one in which the model gives its reasons before its bands, and keeps the scores of the others.
 
 The data layout is confidential and lives in the gitignored `private/config.toml`; see
 `german_essay_scoring/config.py` for its keys.
