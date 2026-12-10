@@ -1,8 +1,8 @@
 # Automated scoring of German L2 writing
 
-Processes German learner texts and their ratings into tables. An open source language model, run
-locally on the data server, separates each essay from the printed labels around it; fixed rules check
-its answers and build the other tables.
+Processes German learner texts and their ratings into tables, and scores the texts with an open source
+language model run locally on the data server. Fixed rules build the tables; the model also names the
+printed labels around each essay, which is reported as a comparison with the rules.
 
 **This repository contains code only, no data.** The project data are confidential and stay on the
 data server. Never commit data, or model outputs that contain text.
@@ -12,12 +12,13 @@ data server. Never commit data, or model outputs that contain text.
 On the data server, with a GPU and the model downloaded:
 
 ```bash
-make data
+make data    # builds the tables
+make score   # scores the essays and compares the bands with the reference and the human raters
 ```
 
-This writes ratings, essays, task prompts and reference documents to `outputs/`, and prints counts,
-ids and file names only. The tables hold texts and ratings, so they stay on the server. Set another
-model or GPU with `make data MODEL=<Hugging Face id> GPU=1`.
+`make data` writes ratings, essays, task prompts and reference documents to `outputs/`. Both
+commands print counts, ids, file names and agreement figures only; the tables hold texts and ratings, so
+they stay on the server. Set another model or GPU with `make score MODEL=<Hugging Face id> GPU=1`.
 
 The data layout is confidential and lives in the gitignored `private/config.toml`; see
 `german_essay_scoring/config.py` for its keys.

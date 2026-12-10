@@ -1,8 +1,8 @@
-"""Extracts essay texts from one-essay-per-file PDFs into one table, with an open source model.
+"""Extracts essay texts from one-essay-per-file PDFs into one table, and tests an open source model on it.
 
 The model gets each PDF's numbered lines and names the header lines. Fixed rules (the
-layout's heading_pattern) check its answer: where the two differ, the rules decide and
-the summary names the file. Only whole lines are dropped, so no wording changes. Level,
+layout's heading_pattern) decide which lines are dropped; the summary names the files on
+which the model differs. Only whole lines are dropped, so no wording changes. Level,
 set, task and performance come from the folder and file names; see
 `german_essay_scoring.config.load_essays` for the layout keys. Each output row is one
 essay, with the fields of `Essay`.

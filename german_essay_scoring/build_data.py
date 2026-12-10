@@ -1,6 +1,6 @@
 """Builds every data table in one run: ratings, essays, task prompts and reference documents.
 
-An open source model on the local GPU extracts the essays; the other steps are rule-based.
+Every step is rule-based; for the essays, an open source model's reading is compared with the rules.
 The tables go to <out>/harmonised, <out>/essays, <out>/tasks and <out>/documents. A step
 whose config part is absent is skipped. Every step prints counts, ids and file names
 only, so the output is safe to share.

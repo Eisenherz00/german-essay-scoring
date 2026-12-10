@@ -1,7 +1,7 @@
 """Reads and writes the CSV tables the steps exchange, and reads spreadsheet cell fills."""
 
 import csv
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import asdict, fields
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,10 +26,15 @@ def write_records(path: Path, records: Iterable["DataclassInstance"], columns: S
         writer.writerows(asdict(r) for r in records)
 
 
+def iter_rows(path: Path) -> Iterator[Row]:
+    """Yields the rows of a CSV table one by one, for tables too large to hold."""
+    with path.open(encoding="utf-8", newline="") as fh:
+        yield from csv.DictReader(fh)
+
+
 def read_rows(path: Path) -> list[Row]:
     """Returns the rows of a CSV table."""
-    with path.open(encoding="utf-8", newline="") as fh:
-        return list(csv.DictReader(fh))
+    return list(iter_rows(path))
 
 
 def rated_items(path: Path) -> set[ItemKey]:
