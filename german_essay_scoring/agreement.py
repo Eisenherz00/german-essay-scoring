@@ -45,12 +45,14 @@ def mean_kappa(by_criterion: Iterable[Pairs]) -> float | None:
     return sum(known) / len(known) if known and len(known) == len(kappas) else None
 
 
-def mean_kappa_interval(essays: Sequence[Mapping[str, Pairs]], seed: int) -> tuple[float, float] | None:
+def mean_kappa_interval(essays: Sequence[Mapping[str, Pairs]], seed: int, *,
+                        size: int | None = None) -> tuple[float, float] | None:
     """Returns the 95 % bootstrap interval of the mean kappa, resampling essays.
 
     Args:
         essays: The pairs of each essay, per criterion.
         seed: Seed of the resampling.
+        size: How many essays each sample draws; by default as many as there are.
 
     Returns:
         The interval; None if the mean kappa is undefined in every sample.
@@ -59,7 +61,7 @@ def mean_kappa_interval(essays: Sequence[Mapping[str, Pairs]], seed: int) -> tup
     kappas = []
     for _ in range(BOOTSTRAP_SAMPLES):
         sample: dict[str, Pairs] = {}
-        for essay in rng.choices(essays, k=len(essays)):
+        for essay in rng.choices(essays, k=size or len(essays)):
             for criterion, pairs in essay.items():
                 sample.setdefault(criterion, Counter()).update(pairs)
         if (kappa := mean_kappa(sample.values())) is not None:
