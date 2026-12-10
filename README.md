@@ -15,6 +15,7 @@ On the data server, with two GPUs and the model downloaded:
 make data       # builds the tables
 make score      # scores the essays and compares the bands with the reference and the human raters
 make baseline   # does the same with a traditional method, as a yardstick
+make calibrate  # corrects the model's bands for being too strict or lenient
 ```
 
 `make data` writes ratings, essays, task prompts and reference documents to `outputs/`. All

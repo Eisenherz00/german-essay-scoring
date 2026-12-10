@@ -27,6 +27,8 @@ from german_essay_scoring.agreement import (
     Pairs,
     kappa_interval,
     mean_difference,
+    mean_kappa,
+    mean_kappa_interval,
     share_within,
     weighted_kappa,
 )
@@ -234,13 +236,15 @@ def score(cases: list[Case], context: str, model: str, generate: Generate) -> tu
     return scores, unusable
 
 
+def kappa_text(kappa: float | None, interval: tuple[float, float] | None) -> str:
+    """Returns a kappa with its interval, if there is one."""
+    text = "undefined" if kappa is None else f"{kappa:.2f}"
+    return f"{text} [{interval[0]:.2f}, {interval[1]:.2f}]" if interval else text
+
+
 def agreement_line(label: str, pairs: Pairs, groups: Sequence[Pairs] | None = None) -> str:
     """Returns one line of agreement figures, with a kappa interval if groups are given."""
-    kappa = weighted_kappa(pairs)
-    text = "undefined" if kappa is None else f"{kappa:.2f}"
-    interval = kappa_interval(groups, SEED) if groups else None
-    if interval:
-        text += f" [{interval[0]:.2f}, {interval[1]:.2f}]"
+    text = kappa_text(weighted_kappa(pairs), kappa_interval(groups, SEED) if groups else None)
     return (f"    {label}: n {pairs.total()}; kappa {text}; exact {share_within(pairs, 0):.0%}; "
             f"within one band {share_within(pairs, 1):.0%}; mean difference {mean_difference(pairs):+.2f}")
 
@@ -269,7 +273,38 @@ def agreement_lines(scores: list[Score], humans: Humans) -> list[str]:
         lines.append(agreement_line(f"always {BANDS[guess]}", Counter({(guess, r): n for r, n in references.items()})))
         if human := humans.pairs.get((level, criterion)):
             lines.append(agreement_line("human raters", human))
+    return lines + mean_kappa_lines(scores, humans)
+
+
+def mean_kappa_lines(scores: list[Score], humans: Humans) -> list[str]:
+    """Returns the mean kappa over the criteria, per level, of the model and the human raters."""
+    essays: dict[tuple[str, str], dict[ItemKey, dict[str, Pairs]]] = defaultdict(lambda: defaultdict(dict))
+    for s in scores:
+        if s.reference is not None:
+            essay = essays[s.level, s.context][s.set_id, s.task, s.performance]
+            essay[s.criterion] = Counter({(s.band, s.reference): 1})
+    lines = []
+    for level in sorted({level for level, _ in essays}):
+        lines.append(f"- {level}, mean kappa over the criteria")
+        for context in dict.fromkeys(s.context for s in scores):
+            found = list(essays.get((level, context), {}).values())
+            by_criterion: dict[str, Pairs] = {}
+            for essay in found:
+                for criterion, pairs in essay.items():
+                    by_criterion.setdefault(criterion, Counter()).update(pairs)
+            if found:
+                text = kappa_text(mean_kappa(by_criterion.values()), mean_kappa_interval(found, SEED))
+                lines.append(f"    model, {context}: {text}")
+        human = [pairs for (its_level, criterion), pairs in humans.pairs.items()
+                 if its_level == level and criterion != ALL]
+        if human:
+            lines.append(f"    human raters: {kappa_text(mean_kappa(human), None)}")
     return lines
+
+
+def scores_folder(out: Path, model: str) -> Path:
+    """Returns the folder that holds one model's scores."""
+    return out / model.replace("/", "--")
 
 
 def main(argv: Sequence[str] | None = None, load: Callable[[str], Generate] = load_model) -> int:
@@ -304,7 +339,7 @@ def main(argv: Sequence[str] | None = None, load: Callable[[str], Generate] = lo
             print(f"    no usable answer: {set_id} task {task} performance {performance}")
         scores += found
         failed = failed or bool(unusable)
-    out = args.out / args.model.replace("/", "--")
+    out = scores_folder(args.out, args.model)
     out.mkdir(parents=True, exist_ok=True)
     write_records(out / "scores.csv", scores, columns_of(Score))
     print("\n## agreement with the reference (mean difference in bands; negative = stricter)")

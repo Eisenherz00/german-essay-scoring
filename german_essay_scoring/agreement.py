@@ -2,7 +2,7 @@
 
 import random
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 BOOTSTRAP_SAMPLES = 1000
 
@@ -35,8 +35,43 @@ def mean_difference(pairs: Pairs) -> float:
     return sum(n * (a - b) for (a, b), n in pairs.items()) / pairs.total()
 
 
+def mean_kappa(by_criterion: Iterable[Pairs]) -> float | None:
+    """Returns the mean of the criteria's weighted kappas, None if one of them is undefined.
+
+    The kappa of all pairs together also rewards knowing which criteria are rated higher; this mean does not.
+    """
+    kappas = [weighted_kappa(pairs) for pairs in by_criterion]
+    known = [kappa for kappa in kappas if kappa is not None]
+    return sum(known) / len(known) if known and len(known) == len(kappas) else None
+
+
+def mean_kappa_interval(essays: Sequence[Mapping[str, Pairs]], seed: int) -> tuple[float, float] | None:
+    """Returns the 95 % bootstrap interval of the mean kappa, resampling essays.
+
+    Args:
+        essays: The pairs of each essay, per criterion.
+        seed: Seed of the resampling.
+
+    Returns:
+        The interval; None if the mean kappa is undefined in every sample.
+    """
+    rng = random.Random(seed)
+    kappas = []
+    for _ in range(BOOTSTRAP_SAMPLES):
+        sample: dict[str, Pairs] = {}
+        for essay in rng.choices(essays, k=len(essays)):
+            for criterion, pairs in essay.items():
+                sample.setdefault(criterion, Counter()).update(pairs)
+        if (kappa := mean_kappa(sample.values())) is not None:
+            kappas.append(kappa)
+    if not kappas:
+        return None
+    kappas.sort()
+    return kappas[int(0.025 * len(kappas))], kappas[min(int(0.975 * len(kappas)), len(kappas) - 1)]
+
+
 def kappa_interval(groups: Sequence[Pairs], seed: int) -> tuple[float, float] | None:
-    """Returns the 95 % bootstrap interval of the weighted kappa, resampling whole groups.
+    """Returns the 95 % bootstrap interval of the weighted kappa, resampling whole essays.
 
     Args:
         groups: The pairs of each essay, which are drawn together.
@@ -45,15 +80,4 @@ def kappa_interval(groups: Sequence[Pairs], seed: int) -> tuple[float, float] | 
     Returns:
         The interval; None if kappa is undefined in every sample.
     """
-    rng = random.Random(seed)
-    kappas = []
-    for _ in range(BOOTSTRAP_SAMPLES):
-        sample: Pairs = Counter()
-        for group in rng.choices(groups, k=len(groups)):
-            sample.update(group)
-        if (kappa := weighted_kappa(sample)) is not None:
-            kappas.append(kappa)
-    if not kappas:
-        return None
-    kappas.sort()
-    return kappas[int(0.025 * len(kappas))], kappas[min(int(0.975 * len(kappas)), len(kappas) - 1)]
+    return mean_kappa_interval([{"": group} for group in groups], seed)

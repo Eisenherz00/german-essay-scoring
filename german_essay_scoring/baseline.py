@@ -124,6 +124,46 @@ def to_band(value: float) -> int:
     return min(len(BANDS) - 1, max(0, math.floor(value + 0.5)))
 
 
+def leave_one_out(cases: list[Case], criterion: str, vectors: list[Vector]) -> list[tuple[Case, int]]:
+    """Predicts one criterion's band for each essay from all the others.
+
+    Args:
+        cases: The essays of one level.
+        criterion: The criterion to predict.
+        vectors: The features of each essay.
+
+    Returns:
+        (essay, predicted band) per essay with an agreed reference.
+    """
+    rated = [(case, vector, band) for case, vector in zip(cases, vectors, strict=True)
+             if (band := case.bands.get(criterion)) is not None]
+    predicted = []
+    for i, (case, vector, _) in enumerate(rated):
+        others = rated[:i] + rated[i + 1:]
+        if others:
+            value = ridge_prediction([v for _, v, _ in others], [float(b) for _, _, b in others], vector)
+            predicted.append((case, to_band(value)))
+    return predicted
+
+
+def criteria_of(cases: list[Case]) -> list[str]:
+    """Returns the criteria of the essays, in order."""
+    return list(dict.fromkeys(criterion for case in cases for criterion in case.bands))
+
+
+def essay_vectors(cases: list[Case], features: Callable[[str], Vector]) -> list[Vector]:
+    """Returns each essay's text features and its task number, as one column per task."""
+    tasks = sorted({case.key[1] for case in cases})
+    return [[*features(case.text), *(float(case.key[1] == task) for task in tasks)] for case in cases]
+
+
+def score_of(case: Case, criterion: str, band: int, *, model: str, context: str) -> Score:
+    """Returns the score record of one band."""
+    set_id, task, performance = case.key
+    return Score(model=model, context=context, level=case.level, set_id=set_id, task=task, performance=performance,
+                 criterion=criterion, band=band, reference=case.bands[criterion])
+
+
 def score_level(cases: list[Case], name: str) -> list[Score]:
     """Predicts every band of one level's essays, each essay from all the others.
 
@@ -134,22 +174,10 @@ def score_level(cases: list[Case], name: str) -> list[Score]:
     Returns:
         One score per essay and criterion with an agreed reference.
     """
-    tasks = sorted({case.key[1] for case in cases})
-    vectors = [[*FEATURE_SETS[name](case.text), *(float(case.key[1] == task) for task in tasks)] for case in cases]
-    scores = []
-    for criterion in dict.fromkeys(criterion for case in cases for criterion in case.bands):
-        rated = [(case, vector, band) for case, vector in zip(cases, vectors, strict=True)
-                 if (band := case.bands.get(criterion)) is not None]
-        for i, (case, vector, reference) in enumerate(rated):
-            others = rated[:i] + rated[i + 1:]
-            if not others:
-                continue
-            value = ridge_prediction([v for _, v, _ in others], [float(b) for _, _, b in others], vector)
-            set_id, task, performance = case.key
-            scores.append(Score(model=MODEL, context=name, level=case.level, set_id=set_id, task=task,
-                                performance=performance, criterion=criterion, band=to_band(value),
-                                reference=reference))
-    return scores
+    vectors = essay_vectors(cases, FEATURE_SETS[name])
+    return [score_of(case, criterion, band, model=MODEL, context=name)
+            for criterion in criteria_of(cases)
+            for case, band in leave_one_out(cases, criterion, vectors)]
 
 
 def main(argv: Sequence[str] | None = None) -> int:

@@ -8,6 +8,7 @@ from german_essay_scoring.agreement import (
     Pairs,
     kappa_interval,
     mean_difference,
+    mean_kappa,
     share_within,
     weighted_kappa,
 )
@@ -70,3 +71,26 @@ def test_kappa_interval_holds_the_estimate() -> None:
     interval = kappa_interval(groups, 1)
 
     assert interval is not None and kappa is not None and interval[0] < kappa < interval[1]
+
+
+@pytest.mark.parametrize(
+    ("pairs", "expected"),
+    [([PERFECT, Counter({(0, 0): 1, (0, 4): 1})], 0.5), ([PERFECT, Counter()], None), ([], None)],
+    ids=["two-criteria", "one-undefined", "none"],
+)
+def test_mean_kappa_averages_the_criteria(pairs: list[Pairs], expected: float | None) -> None:
+    """Averages the kappas, or gives None where one is missing."""
+    kappa = mean_kappa(pairs)
+
+    assert kappa == expected
+
+
+def test_mean_kappa_gives_no_credit_for_knowing_the_easier_criterion() -> None:
+    """Is 0 for a rater who only knows that one criterion is rated higher, although the pooled kappa is not."""
+    low: Pairs = Counter({(0, 0): 1, (0, 1): 1})
+    high: Pairs = Counter({(4, 4): 1, (4, 3): 1})
+
+    mean, pooled = mean_kappa([low, high]), weighted_kappa(low + high)
+
+    assert mean == 0.0
+    assert pooled == pytest.approx(1 - 8 / 104)
