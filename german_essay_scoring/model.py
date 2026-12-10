@@ -28,7 +28,10 @@ def load_model(name: str) -> Generate:
     )
 
     tokenizer = AutoTokenizer.from_pretrained(name, local_files_only=True)
-    model = AutoModelForCausalLM.from_pretrained(name, dtype="auto", device_map="auto", local_files_only=True)
+    model = AutoModelForCausalLM.from_pretrained(
+        name, dtype="auto", device_map="auto", local_files_only=True,
+        use_kernels=False,  # else it looks online for optional compiled speed-ups
+    )
     if any(weights.device.type != "cuda" for weights in model.parameters()):
         raise RuntimeError(f"{name} does not fit on the visible GPUs")
 
