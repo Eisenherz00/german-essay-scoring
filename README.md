@@ -9,7 +9,7 @@ data server. Never commit data, or model outputs that contain text.
 
 ## Usage
 
-On the data server, with a GPU and the model downloaded:
+On the data server, with two GPUs and the model downloaded:
 
 ```bash
 make data    # builds the tables
@@ -18,7 +18,8 @@ make score   # scores the essays and compares the bands with the reference and t
 
 `make data` writes ratings, essays, task prompts and reference documents to `outputs/`. Both
 commands print counts, ids, file names and agreement figures only; the tables hold texts and ratings, so
-they stay on the server. Set another model or GPU with `make score MODEL=<Hugging Face id> GPU=1`.
+they stay on the server. Set another model or GPU with
+`make score MODEL=<Hugging Face id> GPU=0`.
 
 The data layout is confidential and lives in the gitignored `private/config.toml`; see
 `german_essay_scoring/config.py` for its keys.

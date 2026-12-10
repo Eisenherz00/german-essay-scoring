@@ -1,12 +1,12 @@
 # One-command data processing, scoring and checks. The data layout and data folder come from the private config.
 CONFIG ?= private/config.toml
-MODEL ?= Qwen/Qwen3-8B
-GPU ?= 0
-GPU_RUN = HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES=$(GPU) uv run --with torch --with transformers python
+MODEL ?= Qwen/Qwen3.8-27B
+GPU ?= 0,1
+GPU_RUN = HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES=$(GPU) uv run --with torch --with transformers --with accelerate python
 
 .PHONY: data score check hook
 
-data:   # every table from the real data, into outputs/ (data server; needs a GPU and the downloaded MODEL)
+data:   # every table from the real data, into outputs/ (data server; needs GPUs and the downloaded MODEL)
 	$(GPU_RUN) -m german_essay_scoring.build_data --config $(CONFIG) --model $(MODEL) --out outputs
 
 score:  # the MODEL's bands for every essay, and their agreement with the reference (after make data)
