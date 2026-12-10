@@ -1,8 +1,8 @@
 # Automated scoring of German L2 writing
 
 Processes German learner texts and their ratings into tables. An open source language model, run
-locally on the data server, separates each essay from the printed labels around it; rule-based code
-builds the other tables.
+locally on the data server, separates each essay from the printed labels around it; fixed rules check
+its answers and build the other tables.
 
 **This repository contains code only, no data.** The project data are confidential and stay on the
 data server. Never commit data, or model outputs that contain text.

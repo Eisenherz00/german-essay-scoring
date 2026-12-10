@@ -45,6 +45,7 @@ file_code = "stored"
 [essays]
 subdir = "essays"
 file_pattern = 'Task\\s*(?P<task>\\d+)_Example\\s*(?P<performance>\\d+)\\.pdf$'
+heading_pattern = '^Task \\d+ Example \\d+$'
 level_pattern = '^(?P<level>L\\d)_'
 
 [essays.synthetic.L1]

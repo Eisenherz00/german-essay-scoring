@@ -99,6 +99,8 @@ class EssayLayout:
 
     subdir: str
     file_pattern: re.Pattern[str]
+    heading_pattern: re.Pattern[str]
+    ignore_pattern: re.Pattern[str] | None  # PDFs that are not essays
     level_pattern: re.Pattern[str]
     synthetic: dict[str, EssayTemplate]  # level -> template
 
@@ -287,13 +289,16 @@ def load_essays(raw: Raw) -> EssayLayout:
     """Reads the [essays] table.
 
     Keys: subdir (folder under the data root holding one folder per set), file_pattern
-    (regex on the file name with groups task and performance), level_pattern (regex on
-    the set folder name with group level), and [essays.synthetic.LEVEL] tables
-    for tests/make_synthetic.py (file, heading: templates with {task} and
-    {performance}; a heading may hold several lines).
+    (regex on the file name with groups task and performance), heading_pattern (regex
+    for header lines to drop), optional ignore_pattern (regex on the names of PDFs that
+    are not essays), level_pattern (regex on the set folder name with group level), and
+    [essays.synthetic.LEVEL] tables for tests/make_synthetic.py (file, heading:
+    templates with {task} and {performance}; a heading may hold several lines).
     """
     return EssayLayout(
         subdir=raw["subdir"], file_pattern=re.compile(raw["file_pattern"]),
+        heading_pattern=re.compile(raw["heading_pattern"]),
+        ignore_pattern=re.compile(raw["ignore_pattern"]) if "ignore_pattern" in raw else None,
         level_pattern=re.compile(raw["level_pattern"]),
         synthetic={level: EssayTemplate(file=t["file"], heading=t["heading"])
                    for level, t in raw.get("synthetic", {}).items()},

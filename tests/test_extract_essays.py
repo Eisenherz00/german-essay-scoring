@@ -1,5 +1,6 @@
 """Tests for german_essay_scoring.extract_essays with a fake model on toy essay PDFs."""
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -7,13 +8,16 @@ import pytest
 from make_synthetic import write_text_pdf
 
 from german_essay_scoring import extract_essays
-from german_essay_scoring.extract_essays import essay_text, header_numbers
+from german_essay_scoring.config import EssayLayout
+from german_essay_scoring.extract_essays import EssayText, essay_text, header_numbers
 from german_essay_scoring.tables import Row, read_rows
 
 TOY_CONFIG = """
 [essays]
 subdir = "essays"
 file_pattern = 'Task (?P<task>\\d+)_Example (?P<performance>\\d+)\\.pdf$'
+heading_pattern = '^(?:Task \\d+|\\d+ words)$'
+ignore_pattern = 'sheet'
 level_pattern = '^(?P<level>L\\d)_'
 """
 AN_ESSAY = "L1_a/Task 1_Example 2.pdf"
@@ -58,10 +62,11 @@ def test_summary_never_prints_the_essay(tmp_path: Path, capsys: pytest.CaptureFi
 
 @pytest.mark.parametrize(
     ("files", "answer", "expected"),
-    [([AN_ESSAY], FIRST_LINE_IS_HEADER, 0), ([AN_ESSAY], "sorry", 1),
+    [([AN_ESSAY], FIRST_LINE_IS_HEADER, 0), ([AN_ESSAY], "sorry", 0),
+     ([AN_ESSAY, "L1_a/sheet.pdf"], FIRST_LINE_IS_HEADER, 0),
      ([AN_ESSAY, "notes.pdf"], FIRST_LINE_IS_HEADER, 1),
      ([AN_ESSAY, "L1_a/copy/Task 1_Example 2.pdf"], FIRST_LINE_IS_HEADER, 1), ([], FIRST_LINE_IS_HEADER, 1)],
-    ids=["good", "unusable-answer", "unmatched-name", "duplicate-key", "no-essay"],
+    ids=["good", "unusable-answer", "ignored-name", "unmatched-name", "duplicate-key", "no-essay"],
 )
 def test_exit_code_reports_missing_or_ambiguous_essays(
         tmp_path: Path, capsys: pytest.CaptureFixture[str], files: list[str], answer: str, expected: int) -> None:
@@ -71,25 +76,45 @@ def test_exit_code_reports_missing_or_ambiguous_essays(
     assert result.code == expected
 
 
-def test_line_dropped_below_the_top_is_reported(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Names the file in which the model dropped a line from inside the essay."""
-    result = run(tmp_path, capsys, [AN_ESSAY], '{"header_lines": [1, 3]}')
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [('{"header_lines": []}', "header lines missed 1, other lines dropped 0"),
+     ('{"header_lines": [1, 3]}', "header lines missed 0, other lines dropped 1"), ("sorry", "no usable answer")],
+    ids=["header-missed", "essay-line-dropped", "unusable"],
+)
+def test_wrong_model_answer_is_corrected_by_the_rules(
+        tmp_path: Path, capsys: pytest.CaptureFixture[str], answer: str, expected: str) -> None:
+    """Writes the right essay whatever the model says, and names the file and the mistake."""
+    result = run(tmp_path, capsys, [AN_ESSAY], answer)
 
-    assert f"please check: 1\n    {AN_ESSAY}" in result.printed
+    assert (result.rows[0]["text"], f"{AN_ESSAY}: {expected}" in result.printed) == (
+        "Grüße, ich gehen Haus\nAnna", True)
 
 
-def test_essay_text_keeps_paragraph_breaks() -> None:
-    """Numbers only lines with text, keeps blank lines inside the essay and trims them at its edges."""
-    found = essay_text(["Task 1\n\nfirst\n\nsecond\n\n"], lambda prompt: FIRST_LINE_IS_HEADER)
+def test_summary_counts_how_often_the_model_was_right(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Counts the essays on which model and rules agree."""
+    result = run(tmp_path, capsys, [AN_ESSAY, "L1_b/Task 1_Example 2.pdf"], FIRST_LINE_IS_HEADER)
 
-    assert found == ("first\n\nsecond", {1})
+    assert "model and rules agree on the header lines: 2/2" in result.printed
 
 
-def test_pdf_without_text_is_unusable() -> None:
-    """Returns None for a PDF without a text layer, without asking the model for lines that do not exist."""
-    found = essay_text([""], lambda prompt: FIRST_LINE_IS_HEADER)
+LAYOUT = EssayLayout(subdir="", file_pattern=re.compile("x"), heading_pattern=re.compile(r"^(?:Task \d+|\d+ words)$"),
+                     ignore_pattern=None, level_pattern=re.compile("x"), synthetic={})
 
-    assert found is None
+
+@pytest.mark.parametrize(
+    ("page", "answer", "expected"),
+    [("Task 1\n\nfirst\n\nsecond\n\n90 words", '{"header_lines": [1, 4]}',
+      EssayText(text="first\n\nsecond", header_lines=2, difference=None)),
+     ("Task 1\n", FIRST_LINE_IS_HEADER, EssayText(text="", header_lines=1, difference="no usable answer")),
+     ("", FIRST_LINE_IS_HEADER, EssayText(text="", header_lines=0, difference="no usable answer"))],
+    ids=["paragraphs-kept", "only-header", "no-text-layer"],
+)
+def test_essay_text_drops_headers_and_blank_edges(page: str, answer: str, expected: EssayText) -> None:
+    """Keeps paragraph breaks, drops labels at both ends, and leaves nothing of a page without an essay."""
+    found = essay_text([page], LAYOUT, lambda prompt: answer)
+
+    assert found == expected
 
 
 @pytest.mark.parametrize(
