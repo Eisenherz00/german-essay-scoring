@@ -16,6 +16,7 @@ german_essay_scoring/
   extract_essays.py     extracts essay texts from one-essay-per-file PDFs into one table
   extract_tasks.py      splits task-sheet PDFs into one row per task prompt
   extract_documents.py  extracts the full text of reference documents, marking identical ones
+  qwen_extract.py       extracts the essays with a local language model, as a comparison (`make qwen`)
   build_data.py         runs the build steps above in one go (see Makefile)
   check_data.py         checks the built tables for extraction and linking mistakes
   show_pdf.py           prints a PDF's text page by page, for a person to read on the server

@@ -1,13 +1,11 @@
 """Tests for german_essay_scoring.qwen_extract with a fake model on one toy essay."""
 
-import json
 from pathlib import Path
 
 import pytest
 
 from german_essay_scoring import make_synthetic, qwen_extract
-from german_essay_scoring.extract_essays import Essay
-from german_essay_scoring.qwen_extract import Generate, changed_words, parse_answer
+from german_essay_scoring.qwen_extract import Generate, header_numbers, word_changes
 from german_essay_scoring.tables import read_rows
 
 TOY_CONFIG = """
@@ -17,9 +15,7 @@ file_pattern = 'Task (?P<task>\\d+)_Example (?P<performance>\\d+)\\.pdf$'
 heading_pattern = '^Task \\d+$'
 level_pattern = '^(?P<level>L\\d)_'
 """
-RULE_ESSAY = Essay(level="L1", set_id="L1_a", task=1, performance=2, source_file="L1_a/x.pdf", pages=1,
-                   words=2, header_lines=0, text="ich habe")
-GOOD_ANSWER = json.dumps({"task": 1, "performance": 2, "text": "ich gehen Haus"})
+GOOD_ANSWER = '{"header_lines": [1]}'
 
 
 def run(tmp_path: Path, answer: str) -> int:
@@ -37,8 +33,8 @@ def run(tmp_path: Path, answer: str) -> int:
                               "--out", str(tmp_path / "out")], load)
 
 
-def test_usable_answer_is_written_to_the_table(tmp_path: Path) -> None:
-    """Writes the model's text under the essay's key."""
+def test_essay_is_written_without_the_header_line(tmp_path: Path) -> None:
+    """Writes the learner's text unchanged, under the ids of the file name."""
     run(tmp_path, GOOD_ANSWER)
 
     rows = read_rows(tmp_path / "out" / "essays.csv")
@@ -47,48 +43,62 @@ def test_usable_answer_is_written_to_the_table(tmp_path: Path) -> None:
         ("L1_a", "1", "2", "ich gehen Haus")]
 
 
-def test_summary_counts_a_corrected_learner_error(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """Counts the word the model corrected without printing the text."""
-    run(tmp_path, GOOD_ANSWER.replace("gehen", "gehe"))
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [(GOOD_ANSWER, "RESULT: OK"), ('{"header_lines": []}', "0 essay words lost, 2 extra words kept"),
+     ('{"header_lines": [2]}', "3 essay words lost, 2 extra words kept"), ("sorry", "no usable answer")],
+    ids=["right", "header-kept", "essay-dropped", "unusable"],
+)
+def test_summary_reports_the_outcome(tmp_path: Path, capsys: pytest.CaptureFixture[str], answer: str,
+                                     expected: str) -> None:
+    """Names what went wrong with an essay."""
+    run(tmp_path, answer)
 
     printed = capsys.readouterr().out
 
-    assert "L1_a task 1 performance 2: 1 words changed" in printed and "Haus" not in printed
+    assert expected in printed
 
 
-@pytest.mark.parametrize(("answer", "expected"), [(GOOD_ANSWER, 0), ("sorry", 1)], ids=["usable", "unusable"])
-def test_exit_code_reports_unusable_answers(tmp_path: Path, answer: str, expected: int) -> None:
-    """Returns 1 only when the model's answer cannot be read."""
+def test_summary_never_prints_the_essay(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Keeps the text out of the summary even when the essay differs."""
+    run(tmp_path, '{"header_lines": []}')
+
+    printed = capsys.readouterr().out
+
+    assert "Haus" not in printed
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"), [(GOOD_ANSWER, 0), ('{"header_lines": []}', 1), ("sorry", 1)],
+    ids=["right", "header-kept", "unusable"],
+)
+def test_exit_code_reports_problems(tmp_path: Path, answer: str, expected: int) -> None:
+    """Returns 0 only when every essay equals the rule-based one."""
     code = run(tmp_path, answer)
 
     assert code == expected
 
 
 @pytest.mark.parametrize(
-    "answer",
-    ["", "no json", '{"task": 1, "text": "a"}', '{"task": 1, "performance": 2, "text": " "}', '{"task": 1, "per'],
-    ids=["empty", "prose", "missing-key", "blank-text", "cut-off"],
+    ("answer", "expected"),
+    [('```json\n{"header_lines": [1, 2]}\n```', {1, 2}), ('{"header_lines": []}', set()), ("", None),
+     ("prose", None), ('{"lines": [1]}', None), ('{"header_lines": ["1"]}', None),
+     ('{"header_lines": [4]}', None), ('{"header_lines": [1, 2, 3]}', None), ('{"header_lines": [1', None)],
+    ids=["fenced", "no-header", "empty", "prose", "wrong-key", "text-number", "no-such-line", "all-lines", "cut-off"],
 )
-def test_parse_answer_rejects_unusable_answers(answer: str) -> None:
-    """Returns None for an answer that is not the JSON asked for."""
-    essay = parse_answer(answer, RULE_ESSAY)
+def test_header_numbers_accepts_only_possible_lines(answer: str, expected: set[int] | None) -> None:
+    """Reads line numbers from a three-line text and rejects impossible answers."""
+    numbers = header_numbers(answer, 3)
 
-    assert essay is None
-
-
-def test_parse_answer_reads_fenced_json_with_raw_line_breaks() -> None:
-    """Accepts a code fence and unescaped line breaks."""
-    essay = parse_answer('```json\n{"task": 1, "performance": 2, "text": "a\nb"}\n```', RULE_ESSAY)
-
-    assert essay is not None and essay.text == "a\nb"
+    assert numbers == expected
 
 
 @pytest.mark.parametrize(
-    ("second", "expected"), [("ich\nhabe Zeit", 0), ("ich Zeit", 1), ("ich hatte viel Zeit", 2)],
-    ids=["line-break-only", "dropped", "replaced-and-added"],
+    ("model", "expected"), [("ich\nhabe Zeit", (0, 0)), ("ich Zeit", (1, 0)), ("Modul A ich habe Zeit", (0, 2))],
+    ids=["line-break-only", "lost", "extra"],
 )
-def test_changed_words_counts_edits(second: str, expected: int) -> None:
-    """Counts edited words and ignores line breaks."""
-    count = changed_words("ich habe Zeit", second)
+def test_word_changes_counts_lost_and_extra_words(model: str, expected: tuple[int, int]) -> None:
+    """Counts lost and extra words and ignores line breaks."""
+    counts = word_changes("ich habe Zeit", model)
 
-    assert count == expected
+    assert counts == expected
