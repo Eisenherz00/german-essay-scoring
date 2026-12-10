@@ -4,13 +4,16 @@ MODEL ?= Qwen/Qwen3.8-27B
 GPU ?= 0,1
 GPU_RUN = HF_HUB_OFFLINE=1 CUDA_VISIBLE_DEVICES=$(GPU) uv run --with torch --with transformers --with accelerate python
 
-.PHONY: data score check hook
+.PHONY: data score baseline check hook
 
 data:   # every table from the real data, into outputs/ (data server; needs GPUs and the downloaded MODEL)
 	$(GPU_RUN) -m german_essay_scoring.build_data --config $(CONFIG) --model $(MODEL) --out outputs
 
 score:  # the MODEL's bands for every essay, and their agreement with the reference (after make data)
 	$(GPU_RUN) -m german_essay_scoring.score_essays --model $(MODEL) --tables outputs --out outputs/scores
+
+baseline:  # the same comparison for a traditional method, without a language model (after make data)
+	uv run python -m german_essay_scoring.baseline --tables outputs --out outputs/scores
 
 check:  # lint, type check and tests; run before every commit
 	uv run ruff check .

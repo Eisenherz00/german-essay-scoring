@@ -257,7 +257,7 @@ def agreement_lines(scores: list[Score], humans: Humans) -> list[str]:
     for level, criterion in sorted({(level, criterion) for level, criterion, _ in groups}):
         lines.append(f"- {level}, {criterion}")
         references: Counter[int] = Counter()
-        for context in CONTEXTS:
+        for context in dict.fromkeys(s.context for s in scores):
             by_essay = list(groups.get((level, criterion, context), {}).values())
             pairs: Pairs = sum(by_essay, Counter())
             if pairs:

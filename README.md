@@ -12,11 +12,12 @@ data server. Never commit data, or model outputs that contain text.
 On the data server, with two GPUs and the model downloaded:
 
 ```bash
-make data    # builds the tables
-make score   # scores the essays and compares the bands with the reference and the human raters
+make data       # builds the tables
+make score      # scores the essays and compares the bands with the reference and the human raters
+make baseline   # does the same with a traditional method, as a yardstick
 ```
 
-`make data` writes ratings, essays, task prompts and reference documents to `outputs/`. Both
+`make data` writes ratings, essays, task prompts and reference documents to `outputs/`. All
 commands print counts, ids, file names and agreement figures only; the tables hold texts and ratings, so
 they stay on the server. Set another model or GPU with
 `make score MODEL=<Hugging Face id> GPU=0`.
